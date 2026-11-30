@@ -1,0 +1,17 @@
+agent-poc:
+  worker-base-url: http://localhost:3100
+  internal-secret: test-internal-worker-secret-32chars-minimum
+  previous-internal-secret: test-previous-worker-secret-32chars-min
+  jwt-secret-base64: dGVzdC1zY2VuZW1pbGwtZGVsZWdhdGVkLWp3dC1zZWNyZXQta2V5LTMyYnl0ZXM=
+  user-jwt-secret-base64: dGVzdC1zY2VuZW1pbGwtdXNlci1qd3Qtc2VjcmV0LWtleS0zMmJ5dGVzLW1pbg==
+  public-mcp-url: http://localhost:18080/mcp
+  llm-proxy-url: http://localhost:18080/internal/agent/llm
+  llm-upstream-base-url: ""
+  llm-upstream-api-key: ""
+  delegated-token-ttl-seconds: 300
+  lease-ttl-seconds: 30
+  turn-timeout-seconds: 120
+  enabled: true
+  max-concurrent-turns-per-tenant: 5
+  daily-credits-limit-per-tenant: 10000.0000
+  allow-dev-defaults: false

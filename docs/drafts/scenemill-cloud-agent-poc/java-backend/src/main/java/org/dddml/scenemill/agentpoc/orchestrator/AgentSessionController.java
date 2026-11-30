@@ -1,7 +1,14 @@
 package org.dddml.scenemill.agentpoc.orchestrator;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import jakarta.validation.Valid;
 import org.dddml.scenemill.agentpoc.auth.DelegatedTokenService;
 import org.dddml.scenemill.agentpoc.config.AgentPocProperties;
+import org.dddml.scenemill.agentpoc.dto.CancelTurnResponse;
+import org.dddml.scenemill.agentpoc.dto.ErrorResponse;
+import org.dddml.scenemill.agentpoc.dto.ReplayEventsResponse;
+import org.dddml.scenemill.agentpoc.dto.TurnRequest;
 import org.dddml.scenemill.agentpoc.persistence.AgentPersistenceService;
 import org.dddml.scenemill.agentpoc.tenant.ScenemillPrincipal;
 import org.springframework.http.HttpStatus;
@@ -20,11 +27,9 @@ import java.util.UUID;
 /**
  * Frontend-facing BFF Controller for SceneMill web-studio / circle-web-app.
  *
- * - Enforces ScenemillPrincipal + project ACL (404 on unauthorized project)
- * - Verifies existing session project ownership before starting a Turn
- * - Mints short-lived per-turn delegated MCP & LLM tokens
- * - Streams DSH Worker NDJSON frames out as standard SSE (non-transactional)
- * - Uses active lease metadata to report explicit multi-replica cancel outcomes
+ * - Enforces ScenemillPrincipal + project ACL across EVERY endpoint (404 on unauthorized project)
+ * - Enforces kill-switch (`agent-poc.enabled`)
+ * - Uses strong-typed DTOs with OpenAPI metadata
  */
 @RestController
 @RequestMapping("/api/agent/sessions")
@@ -47,12 +52,19 @@ public class AgentSessionController {
         this.props = props;
     }
 
+    @Operation(summary = "Execute a single agent turn and stream NDJSON frames as SSE")
+    @ApiResponse(responseCode = "200", description = "SSE event stream started")
+    @ApiResponse(responseCode = "404", description = "Project or session not found / unauthorized")
+    @ApiResponse(responseCode = "503", description = "Agent feature disabled")
     @PostMapping(value = "/{sessionId}/turns", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter runTurn(
             @AuthenticationPrincipal ScenemillPrincipal principal,
             @PathVariable String sessionId,
-            @RequestBody TurnRequest request
+            @Valid @RequestBody TurnRequest request
     ) {
+        if (!props.isAgentEnabled()) {
+            throw new AgentDisabledException();
+        }
         if (!principal.canAccessProject(request.projectId())) {
             throw new ProjectAccessDeniedException(request.projectId());
         }
@@ -90,17 +102,16 @@ public class AgentSessionController {
         workerPayload.put("budget", Map.of(
                 "maxSteps", 12,
                 "maxToolCalls", 24,
-                "maxWallClockMs", props.turnTimeoutSeconds() * 1000
+                "maxWallClockMs", props.effectiveTurnTimeoutSeconds() * 1000
         ));
 
-        SseEmitter emitter = new SseEmitter(props.turnTimeoutSeconds() * 1000 + 10_000L);
+        SseEmitter emitter = new SseEmitter(props.effectiveTurnTimeoutSeconds() * 1000 + 10_000L);
         workerClient.streamTurnNdjson(workerPayload).subscribe(
                 line -> {
                     if (line == null || line.isBlank()) return;
                     try {
                         emitter.send(SseEmitter.event().name("agent").data(line));
                     } catch (IOException ex) {
-                        // Browser disconnected; do NOT cancel worker turn so it completes durably in PG
                         emitter.complete();
                     }
                 },
@@ -121,67 +132,62 @@ public class AgentSessionController {
         return emitter;
     }
 
+    @Operation(summary = "Cooperatively cancel an active turn on a session")
+    @ApiResponse(responseCode = "200", description = "Turn cancelled synchronously or already idle")
+    @ApiResponse(responseCode = "202", description = "Cancellation persisted for async multi-replica delivery")
+    @ApiResponse(responseCode = "404", description = "Session not found or project unauthorized")
     @PostMapping("/{sessionId}/cancel")
-    public ResponseEntity<Map<String, Object>> cancelTurn(
+    public ResponseEntity<CancelTurnResponse> cancelTurn(
             @AuthenticationPrincipal ScenemillPrincipal principal,
             @PathVariable String sessionId
     ) {
-        if (persistenceService.statSession(principal.tenantId(), sessionId).isEmpty()) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "session not found"));
+        var snapshot = persistenceService.statSession(principal.tenantId(), sessionId)
+                .orElseThrow(() -> new ProjectAccessDeniedException(sessionId));
+        if (!principal.canAccessProject(snapshot.projectId())) {
+            throw new ProjectAccessDeniedException(snapshot.projectId());
         }
 
         var activeLease = persistenceService.findActiveLease(principal.tenantId(), sessionId);
         if (activeLease.isEmpty()) {
-            return ResponseEntity.ok(Map.of(
-                    "cancelled", false,
-                    "status", "ALREADY_IDLE",
-                    "sessionId", sessionId
-            ));
+            return ResponseEntity.ok(new CancelTurnResponse(false, "ALREADY_IDLE", sessionId, null));
         }
 
         var outcome = workerClient.cancelSession(sessionId);
         if (outcome.cancelled()) {
-            return ResponseEntity.ok(Map.of(
-                    "cancelled", true,
-                    "status", "CANCELLED",
-                    "sessionId", sessionId,
-                    "ownerWorkerId", activeLease.get().ownerWorkerId()
-            ));
+            return ResponseEntity.ok(new CancelTurnResponse(true, "CANCELLED", sessionId, activeLease.get().ownerWorkerId()));
         }
-        if ("NOT_ON_THIS_WORKER".equals(outcome.status())) {
-            // In a multi-replica deployment, surface explicit routing conflict instead of silent 404
-            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
-                    "cancelled", false,
-                    "status", "OWNED_BY_OTHER_WORKER",
-                    "sessionId", sessionId,
-                    "ownerWorkerId", activeLease.get().ownerWorkerId()
-            ));
-        }
-        return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
-                "cancelled", false,
-                "status", outcome.status(),
-                "sessionId", sessionId,
-                "ownerWorkerId", activeLease.get().ownerWorkerId()
-        ));
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .body(new CancelTurnResponse(false, "CANCEL_REQUESTED_ASYNC", sessionId, activeLease.get().ownerWorkerId()));
     }
 
+    @Operation(summary = "Replay durable session events starting from a sequence offset")
+    @ApiResponse(responseCode = "200", description = "Durable events returned")
+    @ApiResponse(responseCode = "404", description = "Session not found or project unauthorized")
     @GetMapping("/{sessionId}/events")
-    public ResponseEntity<?> replayEvents(
+    public ResponseEntity<ReplayEventsResponse> replayEvents(
             @AuthenticationPrincipal ScenemillPrincipal principal,
             @PathVariable String sessionId,
             @RequestParam(defaultValue = "0") int afterSeq
     ) {
-        try {
-            var events = persistenceService.readEvents(principal.tenantId(), sessionId, afterSeq, 1000);
-            return ResponseEntity.ok(Map.of("sessionId", sessionId, "events", events));
-        } catch (AgentPersistenceService.SessionNotFoundException ex) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "session not found"));
+        var snapshot = persistenceService.statSession(principal.tenantId(), sessionId)
+                .orElseThrow(() -> new ProjectAccessDeniedException(sessionId));
+        if (!principal.canAccessProject(snapshot.projectId())) {
+            throw new ProjectAccessDeniedException(snapshot.projectId());
         }
+        var events = persistenceService.readEvents(principal.tenantId(), sessionId, afterSeq, 1000);
+        return ResponseEntity.ok(new ReplayEventsResponse(sessionId, events));
     }
 
     @ExceptionHandler(ProjectAccessDeniedException.class)
-    public ResponseEntity<Map<String, Object>> handleAccessDenied() {
-        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "project not found"));
+    public ResponseEntity<ErrorResponse> handleAccessDenied() {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(new ErrorResponse("NOT_FOUND", "Session or project not found"));
+    }
+
+    @ExceptionHandler(AgentDisabledException.class)
+    public ResponseEntity<ErrorResponse> handleDisabled() {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(new ErrorResponse("AGENT_DISABLED", "Cloud agent is currently disabled"));
     }
 
     private List<String> resolveDomainsForPreset(String preset) {
@@ -191,11 +197,15 @@ public class AgentSessionController {
         return List.of("script", "character");
     }
 
-    public record TurnRequest(String projectId, String preset, String text, String provider, String model) {}
-
     static class ProjectAccessDeniedException extends RuntimeException {
-        ProjectAccessDeniedException(String projectId) {
-            super("Unauthorized project: " + projectId);
+        ProjectAccessDeniedException(String target) {
+            super("Unauthorized: " + target);
+        }
+    }
+
+    static class AgentDisabledException extends RuntimeException {
+        AgentDisabledException() {
+            super("Agent feature disabled");
         }
     }
 }

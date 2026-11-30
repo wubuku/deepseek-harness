@@ -27,14 +27,22 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
 
 agent-poc:
   worker-base-url: ${AGENT_POC_WORKER_BASE_URL:http://localhost:3100}
-  internal-secret: ${AGENT_POC_INTERNAL_SECRET:poc-internal-shared-secret-change-in-prod}
-  jwt-secret-base64: ${AGENT_POC_JWT_SECRET:cG9jLXNjZW5lbWlsbC1kZWxlZ2F0ZWQtdG9rZW4tc2VjcmV0LTMyYnl0ZXM=}
+  internal-secret: ${AGENT_POC_INTERNAL_SECRET:}
+  previous-internal-secret: ${AGENT_POC_PREVIOUS_INTERNAL_SECRET:}
+  jwt-secret-base64: ${AGENT_POC_JWT_SECRET:}
+  user-jwt-secret-base64: ${AGENT_POC_USER_JWT_SECRET:}
   public-mcp-url: ${AGENT_POC_PUBLIC_MCP_URL:http://localhost:18080/mcp}
   llm-proxy-url: ${AGENT_POC_LLM_PROXY_URL:http://localhost:18080/internal/agent/llm}
-  delegated-token-ttl-seconds: 300
-  lease-ttl-seconds: 30
-  turn-timeout-seconds: 120
+  llm-upstream-base-url: ${AGENT_POC_LLM_UPSTREAM_BASE_URL:}
+  llm-upstream-api-key: ${AGENT_POC_LLM_UPSTREAM_API_KEY:}
+  delegated-token-ttl-seconds: ${AGENT_POC_DELEGATED_TOKEN_TTL_SECONDS:300}
+  lease-ttl-seconds: ${AGENT_POC_LEASE_TTL_SECONDS:30}
+  turn-timeout-seconds: ${AGENT_POC_TURN_TIMEOUT_SECONDS:120}
+  enabled: ${AGENT_POC_ENABLED:true}
+  max-concurrent-turns-per-tenant: ${AGENT_POC_MAX_CONCURRENT_TURNS_PER_TENANT:5}
+  daily-credits-limit-per-tenant: ${AGENT_POC_DAILY_CREDITS_LIMIT_PER_TENANT:10000.0000}
+  allow-dev-defaults: ${AGENT_POC_ALLOW_DEV_DEFAULTS:false}

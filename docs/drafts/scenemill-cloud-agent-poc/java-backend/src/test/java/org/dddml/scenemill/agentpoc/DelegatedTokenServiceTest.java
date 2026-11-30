@@ -5,6 +5,7 @@ import org.dddml.scenemill.agentpoc.config.AgentPocProperties;
 import org.dddml.scenemill.agentpoc.tenant.ScenemillPrincipal;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Set;
 
@@ -15,13 +16,21 @@ class DelegatedTokenServiceTest {
 
     private final AgentPocProperties props = new AgentPocProperties(
             "http://localhost:3100",
-            "test-secret",
-            "cG9jLXNjZW5lbWlsbC1kZWxlZ2F0ZWQtdG9rZW4tc2VjcmV0LTMyYnl0ZXM=",
+            "test-internal-worker-secret-32chars-minimum",
+            "test-previous-worker-secret-32chars-min",
+            "dGVzdC1zY2VuZW1pbGwtZGVsZWdhdGVkLWp3dC1zZWNyZXQta2V5LTMyYnl0ZXM=",
+            "dGVzdC1zY2VuZW1pbGwtdXNlci1qd3Qtc2VjcmV0LWtleS0zMmJ5dGVzLW1pbg==",
             "http://localhost:18080/mcp",
             "http://localhost:18080/internal/agent/llm",
+            "",
+            "",
             300,
             30,
-            120
+            120,
+            true,
+            5,
+            new BigDecimal("10000.0000"),
+            false
     );
 
     @Test
