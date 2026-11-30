@@ -3,17 +3,33 @@
  *
  * 1. `scenemill-demo` (ScriptedDemoLlmAdapter):
  *    Zero-key deterministic streaming adapter for offline E2E & CI verification.
- *    Exercises real DSH tool calling (script/character MCP lookup + Tier 2 video
- *    generation proposal with `exec.concludeTurn()`), multi-step loops, and streaming.
+ *    Supports `[delay:<ms>]` in user prompts for deterministic cancel / wall-clock /
+ *    lease-renewal testing while honoring `options.signal`.
  *
  * 2. `scenemill-proxy` (OpenAiCompatibleProxyLlmAdapter):
  *    Streams OpenAI-compatible SSE from SceneMill Java's `/internal/agent/llm`
- *    proxy (or directly from DeepSeek API when configured), so upstream API keys
- *    never need to live inside the Node DSH worker container.
+ *    proxy so upstream API keys never live inside the Node DSH worker container.
  */
 
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import { randomUUID } from 'node:crypto'
+
+async function sleepAbortable(ms, signal) {
+  if (ms <= 0) return
+  signal?.throwIfAborted()
+  await new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 export class ScriptedDemoLlmAdapter extends LlmAdapter {
   providerInfo(provider) {
@@ -38,7 +54,13 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
     const lastUserText = extractLastUserText(messages)
     const hasToolResult = lastMsg?.role === 'tool'
 
-    // Step 1: If user asks to inspect script/character or generate video and we haven't called tools yet
+    // Deterministic slow-turn hook for cancel / wall-clock / lease-renew tests
+    const delayMatch = lastUserText.match(/\[delay:(\d+)\]/)
+    if (delayMatch) {
+      const delayMs = Math.min(Number(delayMatch[1]), 60_000)
+      await sleepAbortable(delayMs, options.signal)
+    }
+
     if (!hasToolResult && /角色|对白|剧本|分镜|视频|生成|script|character|video/i.test(lastUserText)) {
       const wantsVideo = /生成视频|提交视频|video/i.test(lastUserText)
       const toolName = wantsVideo
@@ -67,7 +89,6 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
       return
     }
 
-    // Step 2: Synthesize streamed final answer from tool results or general prompt
     const summary = hasToolResult
       ? `已完成 SceneMill 项目数据核查。工具返回结果：${extractToolText(lastMsg)}。如需继续修改分镜提示词或发起视频生成提案，请告诉我具体镜头编号。`
       : `收到你的指令：「${lastUserText}」。我可以帮你查询当前项目的剧本、角色参考图、分镜列表，或在人工确认前起草视频生成提案。`
@@ -76,7 +97,7 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
     const chunks = summary.match(/.{1,12}/g) ?? [summary]
     for (const part of chunks) {
       options.signal?.throwIfAborted()
-      await new Promise((r) => setTimeout(r, 5))
+      await sleepAbortable(5, options.signal)
       yield { type: 'text-delta', index: 0, text: part }
     }
     yield { type: 'block-end', index: 0, block: { type: 'text', text: summary } }
@@ -142,7 +163,8 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
     })
 
     if (!res.ok) {
-      throw new LlmError(`LLM proxy returned HTTP ${res.status}`, 'PROVIDER_ERROR', { status: res.status })
+      const errBody = await res.text().catch(() => '')
+      throw new LlmError(`LLM proxy returned HTTP ${res.status}: ${errBody.slice(0, 200)}`, 'PROVIDER_ERROR', { status: res.status })
     }
 
     let fullText = ''
@@ -152,6 +174,7 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
     let buffer = ''
 
     while (true) {
+      options.signal?.throwIfAborted()
       const { done, value } = await reader.read()
       if (done) break
       buffer += decoder.decode(value, { stream: true })

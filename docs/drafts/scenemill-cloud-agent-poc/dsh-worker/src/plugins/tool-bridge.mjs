@@ -2,30 +2,33 @@
  * Per-Agent Scoped SceneMill Tool Bridge.
  *
  * - Tier 1 tools: call SceneMill's Stateless Streamable HTTP MCP Server (`/mcp`)
- *   using the short-lived, per-turn delegated token minted by Java Spring Boot.
- *   Every call passes through SceneMill's ScenemillPrincipal + @ProjectScoped + PG FORCE RLS.
- * - Tier 2 tools (`propose_video_generation`): NEVER trigger costly Provider create directly.
- *   Instead, emit a structured Action Proposal and call `exec.concludeTurn()` so the turn
- *   ends cleanly with zero hanging approval Promises (scale-to-zero friendly).
+ *   using the CURRENT Turn's short-lived delegated token (`turnAuthRef.current`),
+ *   so reused live AgentHandles never invoke `/mcp` with an expired Turn-1 token.
+ * - Tier 2 tools (`propose_video_generation`): emit a structured Action Proposal
+ *   and call `exec.concludeTurn()` to end the turn cleanly without hanging Promises.
  */
 
 import { randomUUID } from 'node:crypto'
 
 /**
  * Register per-agent SceneMill tools inside `ctx.agents.create/resume`'s `setup(agentCtx)` hook.
- * Credentials live ONLY in this closure and are NEVER logged to SessionEvent.
+ * Credentials are read from `turnAuthRef.current` at call time and cleared after each Turn.
  */
 export async function registerScopedScenemillTools(agentCtx, options) {
   const {
-    mcpEndpoint,
-    mcpToken,
+    turnAuthRef,
     allowedDomains = ['script', 'character', 'storyboard'],
     fetchImpl = globalThis.fetch,
     onProposal,
   } = options
 
-  // 1. Discover permitted tools from SceneMill's Stateless /mcp endpoint (JSON-RPC 2.0)
-  const discoveredTools = await discoverMcpTools(mcpEndpoint, mcpToken, allowedDomains, fetchImpl)
+  const initialAuth = turnAuthRef?.current
+  const discoveredTools = await discoverMcpTools(
+    initialAuth?.mcpEndpoint,
+    initialAuth?.mcpToken,
+    allowedDomains,
+    fetchImpl,
+  )
   const disposers = []
 
   for (const rawTool of discoveredTools) {
@@ -44,14 +47,18 @@ export async function registerScopedScenemillTools(agentCtx, options) {
         return rawTool.annotations?.readOnlyHint === true
       },
       async execute(args, exec) {
-        return callMcpTool(mcpEndpoint, mcpToken, rawTool.name, args, exec.signal, fetchImpl)
+        const auth = turnAuthRef?.current
+        if (!auth?.mcpEndpoint || !auth?.mcpToken) {
+          throw new Error('Missing active Turn delegated MCP credentials (fail-closed)')
+        }
+        return callMcpTool(auth.mcpEndpoint, auth.mcpToken, rawTool.name, args, exec.signal, fetchImpl)
       },
     })
     disposers.push(dispose)
   }
 
-  // 2. Always register Tier 2 proposal tool for costly video generation
-  //    Enforces SceneMill Redline #4: "一次用户确认最多一次 Provider create"
+  // Tier 2 proposal tool for costly video generation
+  // Enforces SceneMill Redline #4: "一次用户确认最多一次 Provider create"
   const disposeProposal = agentCtx.tools.register({
     name: 'propose_video_generation',
     description:
@@ -98,8 +105,6 @@ export async function registerScopedScenemillTools(agentCtx, options) {
         estimatedCredits: args.estimatedCredits ?? 35,
       }
       onProposal?.(proposal)
-      // Native DSH capability: cleanly end the turn after committing this tool result,
-      // avoiding any in-memory hanging Promise so the worker can drain or scale to zero.
       exec.concludeTurn()
       return proposal
     },

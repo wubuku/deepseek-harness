@@ -6,9 +6,12 @@
  * - POST /internal/v1/sessions/:id/cancel    -> cooperative `agent.cancel()` + flush
  * - GET  /internal/v1/health                 -> activeTurns, activeHandles, rssBytes, idleSinceMs
  *
- * Idle Session Eviction (Scale-to-Zero friendly):
- * After a turn finishes and flushes durably, idle AgentHandles are disposed after
- * `idleEvictMs` (default 60s), releasing V8 heap and PG write leases automatically.
+ * Hardening:
+ * - Single active Turn per session (concurrent Turn returns 409 SESSION_BUSY)
+ * - Fail-closed tenant match on live handle reuse (403 TENANT_MISMATCH)
+ * - Per-Turn `maxWallClockMs` cooperative timeout + durable flush
+ * - Dynamic per-Turn `turnAuth` & `turnBudget` holders (no stale Turn-1 MCP token)
+ * - Idle handle eviction after `idleEvictMs` (releases V8 heap & PG write lease)
  */
 
 import http from 'node:http'
@@ -21,7 +24,8 @@ import { registerScopedScenemillTools } from './tool-bridge.mjs'
 export const name = 'scenemill-http-worker'
 
 export class SceneMillHttpWorker {
-  #handles = new Map() // sessionId -> { handle, lastActiveAt, evictTimer, turnActive }
+  #handles = new Map() // sessionId -> { handle, tenantId, domainKey, lastActiveAt, evictTimer, turnActive, turnSink, turnAuth, turnBudget }
+  #inFlightTurns = new Set() // sessionId currently starting or running a Turn
   #activeTurns = 0
   #idleSinceMs = Date.now()
   #draining = false
@@ -81,7 +85,6 @@ export class SceneMillHttpWorker {
       return
     }
 
-    // Internal shared-secret check (matches Java InternalSecretFilter)
     if (this.internalSecret && req.headers['x-internal-worker-secret'] !== this.internalSecret) {
       res.writeHead(401, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: 'unauthorized internal worker call' }))
@@ -105,7 +108,7 @@ export class SceneMillHttpWorker {
       const entry = this.#handles.get(sessionId)
       if (!entry) {
         res.writeHead(404, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ cancelled: false, reason: 'session not active on this worker' }))
+        res.end(JSON.stringify({ cancelled: false, code: 'NOT_ON_THIS_WORKER', reason: 'session not active on this worker' }))
         return
       }
       entry.handle.agent.cancel({ kind: 'user', reason: 'Cancelled by user via Java control plane' })
@@ -121,8 +124,40 @@ export class SceneMillHttpWorker {
   }
 
   async #handleTurn(payload, res) {
+    if (!payload.tenantId || typeof payload.tenantId !== 'string' || payload.tenantId.trim().length === 0) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'tenantId is required (fail-closed)' }))
+      return
+    }
+
     const rawSessionId = payload.sessionId || `sess_${randomUUID().slice(0, 12)}`
     const sessionId = SessionId(rawSessionId)
+
+    // Fail-closed: reject concurrent Turns on the same session rather than racing handles/sinks
+    if (this.#inFlightTurns.has(sessionId)) {
+      res.writeHead(409, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        type: 'turn_error',
+        sessionId,
+        code: 'SESSION_BUSY',
+        message: 'Another Turn is already in progress for this session',
+      }))
+      return
+    }
+
+    // Fail-closed: never reuse a live handle across different tenants
+    const cached = this.#handles.get(sessionId)
+    if (cached && cached.tenantId !== payload.tenantId) {
+      res.writeHead(403, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        type: 'turn_error',
+        sessionId,
+        code: 'TENANT_MISMATCH',
+        message: 'Session belongs to a different tenant',
+      }))
+      return
+    }
+
     const provider = payload.provider || this.defaultProvider
     const model = payload.model || this.defaultModel
 
@@ -137,12 +172,14 @@ export class SceneMillHttpWorker {
       }
     }
 
+    this.#inFlightTurns.add(sessionId)
     this.#activeTurns += 1
     const proposals = []
     let entry
+    let wallClockTimer
+    let wallClockTimedOut = false
 
     try {
-      // Bind per-turn tenant/project/lease metadata & LLM credentials in memory only
       this.persistence?.bindTurnScope?.(sessionId, {
         tenantId: payload.tenantId,
         projectId: payload.projectId,
@@ -158,6 +195,7 @@ export class SceneMillHttpWorker {
       }
 
       entry = await this.#ensureHandle(sessionId, {
+        tenantId: payload.tenantId,
         provider,
         model,
         preset: payload.preset,
@@ -165,9 +203,9 @@ export class SceneMillHttpWorker {
         delegatedAuth: payload.delegatedAuth,
       })
 
-      // Tools are registered once per AgentHandle, but the response they report to
-      // belongs to the current Turn. A live handle therefore keeps the callback
-      // bound to this Turn's writer for as long as the Turn runs.
+      // Bind per-Turn mutable holders so live handles use fresh token, budget, and response sink
+      entry.turnAuth.current = payload.delegatedAuth
+      entry.turnBudget.current = payload.budget
       entry.turnSink.current = (proposal) => {
         proposals.push(proposal)
         writeFrame({ type: 'approval_required', proposal })
@@ -176,6 +214,18 @@ export class SceneMillHttpWorker {
       clearTimeout(entry.evictTimer)
       entry.turnActive = true
       const agent = entry.handle.agent
+
+      const maxWallClockMs = Number(payload.budget?.maxWallClockMs)
+      if (Number.isFinite(maxWallClockMs) && maxWallClockMs > 0) {
+        wallClockTimer = setTimeout(() => {
+          wallClockTimedOut = true
+          agent.cancel({
+            kind: 'user',
+            reason: `Turn wall-clock budget exceeded (${maxWallClockMs}ms)`,
+          })
+        }, maxWallClockMs)
+        wallClockTimer.unref?.()
+      }
 
       let turnEndReason = 'completed'
       const offStream = this.ctx.on('agent/assistant-stream', ({ agent: src, frame }) => {
@@ -207,15 +257,19 @@ export class SceneMillHttpWorker {
         await agent.whenIdle()
         await this.ctx.serial('session/flush', agent.session)
       } finally {
+        clearTimeout(wallClockTimer)
         offStream()
         offSessionEvent()
-        if (entry) entry.turnSink.current = undefined
+        if (entry) {
+          entry.turnSink.current = undefined
+          entry.turnAuth.current = undefined
+        }
       }
 
       writeFrame({
         type: 'turn_ended',
         sessionId,
-        reason: turnEndReason,
+        reason: wallClockTimedOut ? 'wall_clock_timeout' : turnEndReason,
         lastDurableSeq: agent.session.seq - 1,
         proposals,
       })
@@ -227,6 +281,8 @@ export class SceneMillHttpWorker {
         message: err?.message ?? String(err),
       })
     } finally {
+      clearTimeout(wallClockTimer)
+      this.#inFlightTurns.delete(sessionId)
       this.#activeTurns = Math.max(0, this.#activeTurns - 1)
       if (this.#activeTurns === 0) this.#idleSinceMs = Date.now()
       this.turnCredentials?.delete(sessionId)
@@ -240,17 +296,31 @@ export class SceneMillHttpWorker {
   }
 
   async #ensureHandle(sessionId, opts) {
+    const domainKey = [...(opts.delegatedAuth?.allowedDomains ?? [])].sort().join(',')
     const existing = this.#handles.get(sessionId)
-    if (existing) return existing
+    if (existing) {
+      // If allowedDomains changed (e.g. preset switch), evict and re-resume so fresh MCP tools are registered
+      if (existing.domainKey === domainKey && existing.provider === opts.provider && existing.model === opts.model) {
+        return existing
+      }
+      await this.#evictSession(sessionId)
+      // Re-bind turn scope after eviction cleared it
+      this.persistence?.bindTurnScope?.(sessionId, {
+        tenantId: opts.tenantId,
+        projectId: opts.projectId,
+        ownerUserId: opts.userId,
+        preset: opts.preset,
+      })
+    }
 
-    // The Turn response is bound after the handle exists; the tool closure reads
-    // this holder at call time so each Turn reports to its own stream.
     const turnSink = { current: undefined }
+    const turnAuth = { current: opts.delegatedAuth }
+    const turnBudget = { current: opts.budget }
+
     const setup = async (agentCtx) => {
-      installAgentBudgetGuard(agentCtx, opts.budget)
+      installAgentBudgetGuard(agentCtx, turnBudget)
       await registerScopedScenemillTools(agentCtx, {
-        mcpEndpoint: opts.delegatedAuth?.mcpEndpoint,
-        mcpToken: opts.delegatedAuth?.mcpToken,
+        turnAuthRef: turnAuth,
         allowedDomains: opts.delegatedAuth?.allowedDomains,
         fetchImpl: this.fetchImpl,
         onProposal: (proposal) => turnSink.current?.(proposal),
@@ -274,7 +344,19 @@ export class SceneMillHttpWorker {
       })
     }
 
-    const entry = { handle, lastActiveAt: Date.now(), evictTimer: undefined, turnActive: false, turnSink }
+    const entry = {
+      handle,
+      tenantId: opts.tenantId,
+      domainKey,
+      provider: opts.provider,
+      model: opts.model,
+      lastActiveAt: Date.now(),
+      evictTimer: undefined,
+      turnActive: false,
+      turnSink,
+      turnAuth,
+      turnBudget,
+    }
     this.#handles.set(sessionId, entry)
     return entry
   }
@@ -282,7 +364,7 @@ export class SceneMillHttpWorker {
   #scheduleEviction(sessionId, entry) {
     clearTimeout(entry.evictTimer)
     entry.evictTimer = setTimeout(() => {
-      if (!entry.turnActive) {
+      if (!entry.turnActive && !this.#inFlightTurns.has(sessionId)) {
         this.#evictSession(sessionId).catch(() => {})
       }
     }, this.idleEvictMs)

@@ -1,9 +1,10 @@
 /**
  * Entrypoint for the stripped headless SceneMill Cloud Agent DSH Worker.
  *
- * Mounts ONLY the minimal Cordis runtime kernel (~14 services, zero dsh-base,
- * zero local fs/shell/ripgrep/PTY/SQLite) plus SceneMill's HTTP persistence,
- * budget guard, LLM adapters, and HTTP/NDJSON worker gateway.
+ * Directly mounts ONLY the minimal Cordis runtime kernel (~13 core services,
+ * zero dsh-base, zero local fs/shell/ripgrep/PTY/SQLite) plus SceneMill's
+ * HTTP persistence (with lease renewal heartbeat), LLM adapters, and HTTP/NDJSON
+ * worker gateway. Per-agent budget guards are installed inside `setup(agentCtx)`.
  */
 
 import { Context } from '@deepseek-ai/cordis'
@@ -22,17 +23,8 @@ import * as agentLoopPlugin from '@deepseek-ai/dsh-agent-loop'
 
 import { apply as applySessionHttp } from './plugins/session-http.mjs'
 import { apply as applyLlmAdapters } from './plugins/llm-adapters.mjs'
-import { apply as applyBudgetGuard } from './plugins/budget-guard.mjs'
 import { SceneMillHttpWorker } from './plugins/http-worker.mjs'
 
-/**
- * Cordis accepts a plugin function or an `{ apply }` object. Packages that
- * export their plugin as a default function need the module namespace
- * unwrapped before it reaches `ctx.plugin()`.
- *
- * @param {Record<string, unknown>} moduleNamespace imported plugin module
- * @returns {unknown} the plugin value Cordis can resolve
- */
 function asPlugin(moduleNamespace) {
   return moduleNamespace.default ?? moduleNamespace
 }
@@ -66,6 +58,7 @@ export async function startSceneMillWorker(options = {}) {
         baseUrl: options.persistenceBaseUrl ?? process.env.PERSISTENCE_BASE_URL,
         internalSecret: options.internalSecret ?? process.env.WORKER_INTERNAL_SECRET,
         workerId: options.workerId ?? process.env.WORKER_ID,
+        leaseRenewIntervalMs: options.leaseRenewIntervalMs,
         fetchImpl: options.fetchImpl,
       })
     },
@@ -81,12 +74,6 @@ export async function startSceneMillWorker(options = {}) {
       })
     },
   })
-  await ctx.plugin({
-    name: 'scenemill-budget-guard',
-    apply(c) {
-      applyBudgetGuard(c, { defaultMaxSteps: options.defaultMaxSteps ?? 12 })
-    },
-  })
 
   const worker = new SceneMillHttpWorker(ctx, {
     port: options.port ?? Number(process.env.WORKER_PORT ?? 3100),
@@ -100,7 +87,7 @@ export async function startSceneMillWorker(options = {}) {
     fetchImpl: options.fetchImpl,
   })
   const address = await worker.start()
-  return { ctx, worker, address }
+  return { ctx, worker, address, persistence }
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
