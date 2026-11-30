@@ -263,13 +263,45 @@
 
 - **当前基线**：仓库 `deepseek-harness`，分支 `research`，目录 `docs/drafts/scenemill-cloud-agent-poc/`，规划基线 `15ed0d8194`。
 - **未触碰边界**：`packages/`、`apps/`、根 `package.json`、`pnpm-workspace.yaml`、`V1__init_agent_session_rls.sql`。
-- **总体状态**：`IMPLEMENTED_PENDING_HOST_VERIFICATION`（全部 4 个 Checkpoint 已在沙盒内一次性编码落地并按节点完成本地 `git commit`；因沙盒禁止监听端口与运行 Docker/Maven，宿主机验证待按 Handoff 提示词执行）。
+- **总体状态**：`VERIFIED`（2026-12-01 宿主机全量实测：4 个 Checkpoint 全部跑通，过程中发现并修复 1 个生产级缺陷，见下文「宿主机验证修复记录」）。
 
 | Checkpoint | 状态 | 对应提交 | 验证证据 |
 | --- | --- | --- | --- |
-| Checkpoint A（V2 迁移 + 真认证 + EPP + 强类型 DTO） | `implemented` | `a30c24d75f` | `lefthook` `whitespace` + `vendor manifest guard` 通过；待宿主机 `mvn clean test` |
-| Checkpoint B（持久化硬化 + 多副本协作取消 + Worker 自熔断与优雅排空） | `implemented` | `a447bd6604` | `node --check` 全部 `.mjs` 零语法错误 + `lefthook` 通过；待宿主机 `node --test` 与 `mvn clean test` |
-| Checkpoint C（真实 LLM 代理 + 计费账本 + 限流 + Tier 2 CAS + SSE 续传） | `implemented` | `2e0165c107` | `node --check` `tool-bridge.mjs` 通过 + `lefthook` 通过；待宿主机 `mvn clean test` |
-| Checkpoint D（可观测性 + 精简镜像 + 全链路 E2E 脚本与账本同步） | `implemented` | 本提交 | `bash -n scripts/verify-e2e.sh` 语法通过；待宿主机 Docker Compose 实跑 `verify-e2e.sh` 与 20 并发压测 |
+| Checkpoint A（V2 迁移 + 真认证 + EPP + 强类型 DTO） | `verified` | `a30c24d75f` | `mvn clean test` 15/15（V2 迁移、HS256 认证、EPP、ACL 契约） |
+| Checkpoint B（持久化硬化 + 多副本协作取消 + Worker 自熔断与优雅排空） | `verified` | `a447bd6604` | `node --test` 失租自熔断/协作取消/413/优雅排空全绿；SIGTERM 2.2s 优雅关停 |
+| Checkpoint C（真实 LLM 代理 + 计费账本 + 限流 + Tier 2 CAS + SSE 续传） | `verified` | `2e0165c107` | E2E [5/9] 双击确认 200+409 CAS；[6/9] HTTP/1.1 代理计费；[7/9] SSE replay-then-tail |
+| Checkpoint D（可观测性 + 精简镜像 + 全链路 E2E 脚本与账本同步） | `verified` | `ef57c5bcd7` | E2E 9/9 全绿；Prometheus 端点；20 并发压测通过（见下表） |
 
-**下一步恢复入口**：在具备 JDK 21、Maven 3.9、Node 22+ 与 Docker 的宿主机上依次运行 `node --test`、`mvn clean test -Dscenemill.test.postgres-image=postgres:16`、`docker compose up --build -d && bash scripts/verify-e2e.sh`，如有编译或断言偏差直接修到全绿后更新本表并记录实测指标。
+### 10.1 宿主机验证实测数据（2026-12-01）
+
+| 验证项 | 命令 | 结果 |
+| --- | --- | --- |
+| Worker 离线回归 | `node --test dsh-worker/src/test/worker-smoke.test.mjs` | 7/7 通过，进程 1.9s 正常退出 |
+| Java 全量测试 | `mvn clean test -Dscenemill.test.postgres-image=postgres:16`（JDK 21） | 15/15 通过，7 个测试套全绿，真实 PG16.13 + V1/V2 迁移 |
+| 全链路 E2E | `docker compose up --build -d && bash scripts/verify-e2e.sh` | 9/9 硬断言全绿，`Production-hardened E2E verification passed!` |
+| 并发压测 | `bash scripts/verify-concurrency.sh 20`（新增脚本） | 20/20 并发 Turn 2.1s 完成，峰值 RSS 51.26 MiB，回收后 `activeHandles: 0` |
+| 优雅重启 | `docker restart scenemill-dsh-worker` | 2.19s 完成，SIGTERM 排空 → 重新监听，无挂起 |
+| 硬杀冷恢复 | `docker kill -9` → `docker start` | 同一 Session 从 PG 重放续跑，事件链连续（seq 59 → 66） |
+| Worker 镜像 | `docker images` | **179 MB**（修复前 399 MB，-55%） |
+| Java 镜像 | `docker images` | 292 MB |
+| Worker RSS（空闲） | `docker stats` | 27.3 MiB / 512 MiB（5.34%） |
+| Java RSS（空闲） | `docker stats` | 418 MiB |
+
+### 10.2 宿主机验证修复记录
+
+**修复：Docker 镜像内 Worker 启动失败（`ERR_MODULE_NOT_FOUND: @deepseek-ai/dsh-typert-protocol`）**
+
+- **根因**：`dsh-worker/Dockerfile` 手写 COPY 清单仅列 13 个运行时包，而 Checkpoint A–D 使真实闭包增长到 **32 个 workspace 包**（如 `dsh-llm` 新增依赖 `dsh-typert-protocol`、`dsh-tools` 新增 `dsh-sandbox` 等）。宿主机测试全绿（宿主机 `node_modules` 完整），但容器内启动即失败——这是手工维护清单的固有漂移风险。
+- **修复**：
+  1. 新增 `dsh-worker/stage-runtime.mjs`：从 Worker 源码的 `@deepseek-ai/*` import 语句自动推导运行时闭包，递归展开 `dependencies` + 非可选 `peerDependencies`，复制去 `node_modules` 的包源码 + 两个第三方依赖（`zod`、`@standard-schema/spec`）+ `@deepseek-ai` scope 软链，产出独立可运行目录与 `runtime-closure.json` 清单。
+  2. Dockerfile 改为多阶段构建：stage 阶段用完整 repo 跑 `stage-runtime.mjs` 产出 `/runtime`，final 阶段仅 `COPY --from=stage /runtime ./`（22 MB 内容）。任何未来新增的传递依赖会自动进入镜像，不再漂移。
+  3. 删除旧的 `link-workspace-packages.mjs`（已被 `stage-runtime.mjs` 取代）。
+- **验证**：隔离目录启动测试通过（32 包 + 2 第三方，22 MB），容器 healthy，E2E 9/9 全绿。
+- **提交**：`dsh-worker/Dockerfile`、`dsh-worker/stage-runtime.mjs`（新增）、删除 `dsh-worker/link-workspace-packages.mjs`。
+
+**修复：`verify-concurrency.sh` 初版卡死（两个脚本缺陷）**
+
+- RSS 采样循环用 `sleep 0.25`，且 `docker stats` 慢于采样间隔，导致后台循环永不退出、`trap rm -rf` 与其竞争。改为 `sleep 1` 并在 cleanup 中显式 kill 后台 job。
+- 20 个 Turn 用子 shell 包 curl + `wait`（无参数）会等所有后台 job（含采样循环）。改为记录具体 PID 并逐个 wait。
+
+**下一步恢复入口**：无阻塞项。可按主仓接入流程评审后合并。

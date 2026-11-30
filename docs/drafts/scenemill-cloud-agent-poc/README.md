@@ -12,7 +12,7 @@ scenemill-cloud-agent-poc/
 ├── dsh-worker/                         # 裁剪版无头 DSH Worker（零 dsh-base、零本地 FS/Shell/PTY）
 │   ├── package.json                    # 独立依赖清单（直接引用 DSH 已构建产物）
 │   ├── Dockerfile                      # node:22-alpine 极简镜像（支持 read_only: true）
-│   ├── link-workspace-packages.mjs     # 构建/本机软链脚本（仅链接 ~14 个最小运行时包）
+│   ├── stage-runtime.mjs               # 构建期自动推导运行时闭包（32 包 + 2 第三方依赖，替代手工 COPY 清单）
 │   └── src/
 │       ├── index.mjs                   # 极简无头 DSH Worker 启动入口（ESM 直接装配 Cordis 核心插件，无 YAML loader）
 │       ├── plugins/
@@ -80,7 +80,7 @@ docker compose down -v
 
 | 验证项 | 基线结果 |
 | --- | --- |
-| Worker 镜像大小 | 399 MB（仅复制最小运行时包与 `zod` / `@standard-schema/spec`） |
+| Worker 镜像大小 | 179 MB（多阶段构建，只复制 `stage-runtime.mjs` 自动推导的 32 个 workspace 包 + 2 个第三方依赖） |
 | Worker 容器约束 | `read_only: true`、`mem_limit: 512m`、`cpus: 1.0`、tmpfs `/tmp` 64 MB |
 | Worker RSS（`docker stats`） | 空闲 23–26 MiB；活跃 Turn 峰值 73–78 MiB；`IDLE_EVICT_MS` 到期后回落至 25.6 MiB 且 `activeHandles: 0` |
 | 冷重启与硬杀恢复 | `docker restart` / `docker kill -9` 后从 PG 重放历史并补写 `turn/end { interrupted }`，前端收到类型化 `turn_error { code: WORKER_UNAVAILABLE }` |
@@ -113,3 +113,9 @@ docker compose down -v
 | 优雅关停 | `docker restart` 全程 2.4 s，日志出现 `received SIGTERM, draining active sessions...` 后立即重新监听，无挂起 |
 | 冷恢复 | 重启后同一 Session 从 seq 43 续跑至 56，历史由 PG 重放 |
 | Worker 镜像 | 399 MB |
+
+## 生产硬化（Checkpoint A–D，2026-12-01 宿主机验证）
+
+按 [PRODUCTION-READINESS-PLAN.md](PRODUCTION-READINESS-PLAN.md) 实现并通过宿主机全量实测（V2 迁移 + HS256 真认证 + EPP + 强类型 DTO、持久化与多副本取消硬化、真实 LLM 代理 + 计费账本 + 限流 + Tier 2 CAS + SSE 续传、可观测性 + 精简镜像 + 9 步 E2E）。完整验证数据与修复记录见该文档 §10。
+
+关键实测：Worker 离线回归 7/7；Java 测试 15/15（真实 PG16 + V2 迁移）；`verify-e2e.sh` 9/9 硬断言全绿；新增 `scripts/verify-concurrency.sh 20` 验证 20 并发 Turn 2.1s 完成、峰值 RSS 51.3 MiB、回收后 `activeHandles: 0`；SIGTERM 优雅关停 2.2s；硬杀后冷恢复事件链连续；Worker 镜像 179 MB（多阶段构建自动推导闭包，替代手工 COPY 清单——原清单漏掉 19 个传递依赖导致容器启动 `ERR_MODULE_NOT_FOUND`，已修复）。
