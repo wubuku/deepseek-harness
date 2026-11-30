@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -98,73 +99,99 @@ public class AgentSessionController {
             throw new ProjectAccessDeniedException(request.projectId());
         }
 
-        rateLimitAndBudgetGuard.checkOrThrow(principal.tenantId());
+        TurnRateLimitAndBudgetGuard.TurnSlot concurrencySlot =
+                rateLimitAndBudgetGuard.acquireSlotOrThrow(principal.tenantId());
 
-        List<String> allowedDomains = resolveDomainsForPreset(request.preset());
-        String delegatedToken = tokenService.issueTurnToken(principal, request.projectId(), sessionId, allowedDomains);
-        String requestId = MDC.get("requestId");
-        if (requestId == null || requestId.isBlank()) {
-            requestId = "req_" + UUID.randomUUID().toString().substring(0, 8);
-        }
+        // The slot must be released exactly once no matter how this Turn ends:
+        // Worker stream complete/error, subscription cancellation, SSE lifecycle
+        // events, or a synchronous failure before the stream starts. A leaked
+        // slot would 429 the tenant forever.
+        AtomicBoolean slotReleased = new AtomicBoolean(false);
+        Runnable releaseSlotOnce = () -> {
+            if (slotReleased.compareAndSet(false, true)) {
+                concurrencySlot.close();
+            }
+        };
 
-        Map<String, Object> workerPayload = new LinkedHashMap<>();
-        workerPayload.put("requestId", requestId);
-        workerPayload.put("tenantId", principal.tenantId());
-        workerPayload.put("userId", principal.userId());
-        workerPayload.put("projectId", request.projectId());
-        workerPayload.put("sessionId", sessionId);
-        workerPayload.put("preset", request.preset() == null ? "script_copilot" : request.preset());
-        if (request.provider() != null && !request.provider().isBlank()) {
-            workerPayload.put("provider", request.provider());
-        }
-        if (request.model() != null && !request.model().isBlank()) {
-            workerPayload.put("model", request.model());
-        }
-        workerPayload.put("prompt", Map.of("text", request.text()));
-        workerPayload.put("delegatedAuth", Map.of(
-                "mcpEndpoint", props.publicMcpUrl(),
-                "mcpToken", delegatedToken,
-                "allowedDomains", allowedDomains,
-                "llmProxyUrl", props.llmProxyUrl(),
-                "llmToken", delegatedToken
-        ));
-        workerPayload.put("budget", Map.of(
-                "maxSteps", 12,
-                "maxToolCalls", 24,
-                "maxWallClockMs", props.effectiveTurnTimeoutSeconds() * 1000
-        ));
+        SseEmitter emitter;
+        try {
+            List<String> allowedDomains = resolveDomainsForPreset(request.preset());
+            String delegatedToken = tokenService.issueTurnToken(principal, request.projectId(), sessionId, allowedDomains);
+            String requestId = MDC.get("requestId");
+            if (requestId == null || requestId.isBlank()) {
+                requestId = "req_" + UUID.randomUUID().toString().substring(0, 8);
+            }
 
-        SseEmitter emitter = new SseEmitter(props.effectiveTurnTimeoutSeconds() * 1000 + 10_000L);
-        String tenantId = principal.tenantId();
-        workerClient.streamTurnNdjson(workerPayload).subscribe(
-                line -> {
-                    if (line == null || line.isBlank()) return;
-                    FrameMeta meta = extractFrameMeta(line);
-                    streamBroadcaster.publish(tenantId, sessionId, meta.seq(), line, meta.terminal());
-                    try {
-                        SseEmitter.SseEventBuilder ev = SseEmitter.event().name("agent").data(line);
-                        if (meta.seq() != null) {
-                            ev.id(String.valueOf(meta.seq()));
+            Map<String, Object> workerPayload = new LinkedHashMap<>();
+            workerPayload.put("requestId", requestId);
+            workerPayload.put("tenantId", principal.tenantId());
+            workerPayload.put("userId", principal.userId());
+            workerPayload.put("projectId", request.projectId());
+            workerPayload.put("sessionId", sessionId);
+            workerPayload.put("preset", request.preset() == null ? "script_copilot" : request.preset());
+            if (request.provider() != null && !request.provider().isBlank()) {
+                workerPayload.put("provider", request.provider());
+            }
+            if (request.model() != null && !request.model().isBlank()) {
+                workerPayload.put("model", request.model());
+            }
+            workerPayload.put("prompt", Map.of("text", request.text()));
+            workerPayload.put("delegatedAuth", Map.of(
+                    "mcpEndpoint", props.publicMcpUrl(),
+                    "mcpToken", delegatedToken,
+                    "allowedDomains", allowedDomains,
+                    "llmProxyUrl", props.llmProxyUrl(),
+                    "llmToken", delegatedToken
+            ));
+            workerPayload.put("budget", Map.of(
+                    "maxSteps", 12,
+                    "maxToolCalls", 24,
+                    "maxWallClockMs", props.effectiveTurnTimeoutSeconds() * 1000
+            ));
+
+            emitter = new SseEmitter(props.effectiveTurnTimeoutSeconds() * 1000 + 10_000L);
+            emitter.onCompletion(releaseSlotOnce::run);
+            emitter.onTimeout(releaseSlotOnce::run);
+            emitter.onError(t -> releaseSlotOnce.run());
+
+            String tenantId = principal.tenantId();
+            workerClient.streamTurnNdjson(workerPayload).subscribe(
+                    line -> {
+                        if (line == null || line.isBlank()) return;
+                        FrameMeta meta = extractFrameMeta(line);
+                        streamBroadcaster.publish(tenantId, sessionId, meta.seq(), line, meta.terminal());
+                        try {
+                            SseEmitter.SseEventBuilder ev = SseEmitter.event().name("agent").data(line);
+                            if (meta.seq() != null) {
+                                ev.id(String.valueOf(meta.seq()));
+                            }
+                            emitter.send(ev);
+                        } catch (IOException ex) {
+                            // Browser disconnected; Worker turn keeps running durably in PG
+                            emitter.complete();
                         }
-                        emitter.send(ev);
-                    } catch (IOException ex) {
-                        // Browser disconnected; Worker turn keeps running durably in PG
+                    },
+                    err -> {
+                        releaseSlotOnce.run();
+                        String errJson = "{\"type\":\"turn_error\",\"sessionId\":\"" + sessionId
+                                + "\",\"code\":\"WORKER_UNAVAILABLE\",\"message\":\"DSH Worker stream closed before Turn finished; durable events can be replayed\"}";
+                        streamBroadcaster.publish(tenantId, sessionId, null, errJson, true);
+                        try {
+                            emitter.send(SseEmitter.event().name("agent").data(errJson));
+                        } catch (IOException ignored) {
+                            // Browser is already gone.
+                        }
+                        emitter.complete();
+                    },
+                    () -> {
+                        releaseSlotOnce.run();
                         emitter.complete();
                     }
-                },
-                err -> {
-                    String errJson = "{\"type\":\"turn_error\",\"sessionId\":\"" + sessionId
-                            + "\",\"code\":\"WORKER_UNAVAILABLE\",\"message\":\"DSH Worker stream closed before Turn finished; durable events can be replayed\"}";
-                    streamBroadcaster.publish(tenantId, sessionId, null, errJson, true);
-                    try {
-                        emitter.send(SseEmitter.event().name("agent").data(errJson));
-                    } catch (IOException ignored) {
-                        // Browser is already gone.
-                    }
-                    emitter.complete();
-                },
-                emitter::complete
-        );
+            );
+        } catch (RuntimeException ex) {
+            releaseSlotOnce.run();
+            throw ex;
+        }
         return emitter;
     }
 
