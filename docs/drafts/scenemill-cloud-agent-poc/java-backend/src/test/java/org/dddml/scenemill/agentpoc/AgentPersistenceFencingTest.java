@@ -23,8 +23,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers
 class AgentPersistenceFencingTest {
 
+    /**
+     * Registry-mirrored builds may only carry a locally tagged image; override
+     * with `-Dscenemill.test.postgres-image=<ref>` when `postgres:16-alpine`
+     * is unavailable.
+     */
+    private static final String POSTGRES_IMAGE =
+            System.getProperty("scenemill.test.postgres-image", "postgres:16-alpine");
+
     @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine")
+    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>(POSTGRES_IMAGE)
             .withDatabaseName("scenemill_poc_test")
             .withUsername("postgres")
             .withPassword("poc_postgres_password");

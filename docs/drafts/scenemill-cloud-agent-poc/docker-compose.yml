@@ -1,6 +1,8 @@
 services:
   scenemill-poc-db:
-    image: postgres:16-alpine
+    # Registry-blocked hosts can point these at a mirror tag, e.g.
+    # SCENEMILL_POC_PG_IMAGE=docker.1ms.run/library/postgres:16.13.
+    image: ${SCENEMILL_POC_PG_IMAGE:-postgres:16-alpine}
     container_name: scenemill-poc-db
     environment:
       POSTGRES_DB: scenemill_poc

@@ -163,6 +163,7 @@ test('stripped headless DSH worker executes MCP tool call, Tier 2 proposal, and 
     })
     assert.equal(turn1Res.status, 200)
     const frames1 = await readNdjson(turn1Res)
+    if (process.env.SCENEMILL_DEBUG_FRAMES) console.error(JSON.stringify(frames1, null, 2))
     assert.ok(frames1.some((f) => f.type === 'tool_call' && f.name === 'mcp__scenemill__character_list'))
     assert.ok(frames1.some((f) => f.type === 'text_delta'))
     const end1 = frames1.find((f) => f.type === 'turn_ended')
@@ -196,8 +197,36 @@ test('stripped headless DSH worker executes MCP tool call, Tier 2 proposal, and 
     assert.ok(approval, 'expected approval_required proposal frame')
     assert.equal(approval.proposal.status, 'AWAITING_HUMAN_CONFIRMATION')
     assert.equal(gateway.sessions.get('sess-smoke-1').generation, 2, 'cold resume should advance fencing generation')
+
+    // A third Turn reuses the live AgentHandle from Turn 2. Its proposal frame must
+    // go to this Turn's response, not to the response that already closed.
+    const turn3Res = await fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': authHeaderValue },
+      body: JSON.stringify({
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+        projectId: 'proj-demo-001',
+        sessionId: 'sess-smoke-1',
+        preset: 'storyboard_director',
+        prompt: { text: '帮我生成视频，镜头 panel-ep03-s02' },
+        delegatedAuth: {
+          mcpEndpoint: 'http://mock-java.local/mcp',
+          mcpToken: 'delegated-demo-value',
+          allowedDomains: ['storyboard'],
+        },
+      }),
+    })
+    assert.equal(turn3Res.status, 200)
+    const frames3 = await readNdjson(turn3Res)
+    if (process.env.SCENEMILL_DEBUG_FRAMES) console.error(JSON.stringify(frames3, null, 2))
+    const approval3 = frames3.find((f) => f.type === 'approval_required')
+    assert.ok(approval3, 'live AgentHandle must emit approval_required on the current Turn')
+    const end3 = frames3.find((f) => f.type === 'turn_ended')
+    assert.ok(end3)
+    assert.ok(end3.lastDurableSeq >= 0, 'turn_ended must report a durable sequence')
   } finally {
     await worker.drainAndClose()
-    await ctx.stop()
+    await ctx.fiber.dispose()
   }
 })

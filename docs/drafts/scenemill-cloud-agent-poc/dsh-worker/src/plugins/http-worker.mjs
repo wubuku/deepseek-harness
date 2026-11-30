@@ -163,11 +163,15 @@ export class SceneMillHttpWorker {
         preset: payload.preset,
         budget: payload.budget,
         delegatedAuth: payload.delegatedAuth,
-        onProposal: (proposal) => {
-          proposals.push(proposal)
-          writeFrame({ type: 'approval_required', proposal })
-        },
       })
+
+      // Tools are registered once per AgentHandle, but the response they report to
+      // belongs to the current Turn. A live handle therefore keeps the callback
+      // bound to this Turn's writer for as long as the Turn runs.
+      entry.turnSink.current = (proposal) => {
+        proposals.push(proposal)
+        writeFrame({ type: 'approval_required', proposal })
+      }
 
       clearTimeout(entry.evictTimer)
       entry.turnActive = true
@@ -205,13 +209,14 @@ export class SceneMillHttpWorker {
       } finally {
         offStream()
         offSessionEvent()
+        if (entry) entry.turnSink.current = undefined
       }
 
       writeFrame({
         type: 'turn_ended',
         sessionId,
         reason: turnEndReason,
-        lastDurableSeq: agent.session.length - 1,
+        lastDurableSeq: agent.session.seq - 1,
         proposals,
       })
     } catch (err) {
@@ -238,6 +243,9 @@ export class SceneMillHttpWorker {
     const existing = this.#handles.get(sessionId)
     if (existing) return existing
 
+    // The Turn response is bound after the handle exists; the tool closure reads
+    // this holder at call time so each Turn reports to its own stream.
+    const turnSink = { current: undefined }
     const setup = async (agentCtx) => {
       installAgentBudgetGuard(agentCtx, opts.budget)
       await registerScopedScenemillTools(agentCtx, {
@@ -245,7 +253,7 @@ export class SceneMillHttpWorker {
         mcpToken: opts.delegatedAuth?.mcpToken,
         allowedDomains: opts.delegatedAuth?.allowedDomains,
         fetchImpl: this.fetchImpl,
-        onProposal: opts.onProposal,
+        onProposal: (proposal) => turnSink.current?.(proposal),
       })
     }
 
@@ -266,7 +274,7 @@ export class SceneMillHttpWorker {
       })
     }
 
-    const entry = { handle, lastActiveAt: Date.now(), evictTimer: undefined, turnActive: false }
+    const entry = { handle, lastActiveAt: Date.now(), evictTimer: undefined, turnActive: false, turnSink }
     this.#handles.set(sessionId, entry)
     return entry
   }

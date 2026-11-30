@@ -76,3 +76,41 @@ cd docs/drafts/scenemill-cloud-agent-poc
 docker compose up --build -d
 bash scripts/verify-e2e.sh
 ```
+
+Java 后端测试的 Testcontainers 镜像与 Compose 基础镜像都可替换，供无法直连 Docker Hub 的宿主机使用镜像站：
+
+```bash
+mvn test -Dscenemill.test.postgres-image=docker.1ms.run/library/postgres:16.13
+SCENEMILL_POC_PG_IMAGE=docker.1ms.run/library/postgres:16.13 \
+SCENEMILL_POC_NODE_IMAGE=docker.1ms.run/library/node:22-alpine \
+SCENEMILL_POC_MAVEN_IMAGE=docker.1ms.run/library/maven:3.9-eclipse-temurin-21-alpine \
+SCENEMILL_POC_JRE_IMAGE=docker.1ms.run/library/eclipse-temurin:21-jre-alpine \
+  docker compose up --build -d
+```
+
+## 实测结果（2026-12-01，本机 macOS / Docker 29.4，Node 24.21 宿主 + 容器内 Node 22.23）
+
+| 验证项 | 结果 |
+| --- | --- |
+| `node --test dsh-worker/src/test/worker-smoke.test.mjs` | 1/1 通过，覆盖 MCP 工具调用与流式 `text_delta`、`idleEvictMs` 到期后 `activeHandles === 0`、冷恢复后 `generation = 2`、Tier 2 提案帧、**复用活 AgentHandle 的第二个 Turn 仍把 `approval_required` 写入当前响应** |
+| `mvn test` | 3/3 通过：`DelegatedTokenServiceTest` 2 项（含 EXTERNAL 越权拒绝）、`AgentPersistenceFencingTest` 1 项（真实 PG 16 + Flyway + `FORCE RLS` + generation CAS fencing） |
+| `scripts/verify-e2e.sh` | 通过：健康检查、EXTERNAL 越权 404、Turn 1 MCP 工具调用 + SSE 流式、Turn 2 唯一 `approval_required` 帧、Tenant B 重放 404 |
+| 干净 `docker compose up --build -d` 到 E2E 通过 | 约 12 s（依赖镜像已在本机） |
+| Worker 镜像大小 | 399 MB（仅复制 `vendor/`、`packages/` 与 `zod` + `@standard-schema/spec` 两个运行时依赖，不再打包 2 GB 的宿主依赖库） |
+| Worker 容器约束 | `read_only: true`、`mem_limit: 512m`、`cpus: 1.0`、tmpfs `/tmp` 64 MB |
+| Worker RSS（`docker stats`） | 空闲 23–26 MiB；活跃 Turn 峰值 73–78 MiB（上限 512 MiB，约 14–15%）；`IDLE_EVICT_MS` 到期后回落至 25.6 MiB，`/internal/v1/health` 报 `activeHandles: 0` |
+| 冷重启恢复 | `docker restart` 后同一 Session 的下一 Turn 从 PG 重放历史（`session/end-seed` 标记重放边界）并在新 seq 上继续，`lastDurableSeq` 正常递增 |
+| 流中硬杀（`docker kill -9`） | 已落库事件保留；恢复时 DSH 自动补写 `turn/end { reason: interrupted }`，随后同一 Session 正常续跑；对前端输出类型化 `turn_error { code: WORKER_UNAVAILABLE }` 而非 500 |
+
+### 本轮修复的缺陷
+
+这些是首次实跑才暴露的问题，均已在隔离目录内修复并回归：
+
+1. **Worker 无法在仓库外启动**：`@deepseek-ai/*` 未链接到 `dsh-worker/node_modules`；插件以模块命名空间传给 `ctx.plugin()`，而 Cordis 只接受函数或 `{ apply }` 对象。
+2. **持久化句柄不可用**：`HttpSessionPersistence` / `HttpSessionHandle` 使用 `#private` 字段，Cordis 通过代理调用服务方法时私有字段品牌校验失败（`Receiver must be an instance of class ...`）。改为软私有字段，与上游后端一致。
+3. **Tier 2 输出 schema 非法**：`required` 列出了未在 `properties` 中声明的字段，工具注册直接抛 `UNSUPPORTED_SCHEMA`。
+4. **SSE 流被截断**：`SseEmitter` 完成时以 ASYNC dispatch 重新进入安全链，PoC 认证过滤器被跳过导致 `Access Denied` 且响应已提交，curl 报 18（partial transfer）。按 dispatcher type 放行 ASYNC/ERROR。
+5. **`lastDurableSeq` 恒为 null**：读取了不存在的 `agent.session.length`，改用 `agent.session.seq - 1`。
+6. **活句柄丢失审批帧**：工具只在创建 AgentHandle 时注册一次，`onProposal` 因此绑定到首个 Turn 的响应；第二个 Turn 复用活句柄时提案帧写进了已关闭的响应。改为每 Turn 绑定 sink。
+7. **崩溃时前端收到 500**：Worker 流中途关闭时把 transport 异常抛进 `SseEmitter`，响应已提交后无法再写状态码。改为发送类型化 `turn_error`。
+8. **镜像体积与启动竞态**：Worker 镜像曾复制整个 2 GB 依赖库；E2E 脚本在 Worker 监听端口前就发 Turn。分别收敛运行时依赖与加入 Java/Worker 就绪等待。

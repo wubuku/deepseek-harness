@@ -5,7 +5,30 @@ JAVA_BASE="http://localhost:18080"
 SESSION_ID="sess-e2e-$(date +%s)"
 
 echo "==> 1. Check Java Control Plane health"
-curl -sf "${JAVA_BASE}/actuator/health" && echo ""
+JAVA_READY=0
+for _ in $(seq 1 90); do
+  if curl -sf "${JAVA_BASE}/actuator/health"; then
+    echo ""
+    JAVA_READY=1
+    break
+  fi
+  sleep 1
+done
+test "${JAVA_READY}" -eq 1
+
+# Compose reports the Worker as started before its HTTP listener binds; a Turn
+# sent in that window fails with an empty SSE response. Wait for the Worker's own
+# health endpoint through the backend container, which shares the compose network.
+echo "==> 1b. Wait for DSH Worker readiness"
+WORKER_READY=0
+for _ in $(seq 1 60); do
+  if docker exec scenemill-java-backend wget -qO- http://scenemill-dsh-worker:3100/internal/v1/health >/dev/null 2>&1; then
+    WORKER_READY=1
+    break
+  fi
+  sleep 1
+done
+test "${WORKER_READY}" -eq 1
 
 echo "==> 2. Verify EXTERNAL collaborator is blocked (404) for unauthorized project"
 STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${JAVA_BASE}/api/agent/sessions/${SESSION_ID}/turns" \

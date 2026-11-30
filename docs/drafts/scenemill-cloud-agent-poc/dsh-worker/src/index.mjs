@@ -25,29 +25,41 @@ import { apply as applyLlmAdapters } from './plugins/llm-adapters.mjs'
 import { apply as applyBudgetGuard } from './plugins/budget-guard.mjs'
 import { SceneMillHttpWorker } from './plugins/http-worker.mjs'
 
+/**
+ * Cordis accepts a plugin function or an `{ apply }` object. Packages that
+ * export their plugin as a default function need the module namespace
+ * unwrapped before it reaches `ctx.plugin()`.
+ *
+ * @param {Record<string, unknown>} moduleNamespace imported plugin module
+ * @returns {unknown} the plugin value Cordis can resolve
+ */
+function asPlugin(moduleNamespace) {
+  return moduleNamespace.default ?? moduleNamespace
+}
+
 export async function startSceneMillWorker(options = {}) {
   const ctx = new Context()
 
-  ctx.plugin(timerPlugin)
-  ctx.plugin(llmPlugin)
-  ctx.plugin(llmRetryPlugin)
-  ctx.plugin(sessionPlugin)
-  ctx.plugin(sessionProjectionPlugin)
-  ctx.plugin(systemPromptPlugin, {
+  await ctx.plugin(asPlugin(timerPlugin))
+  await ctx.plugin(asPlugin(llmPlugin))
+  await ctx.plugin(asPlugin(llmRetryPlugin))
+  await ctx.plugin(asPlugin(sessionPlugin))
+  await ctx.plugin(asPlugin(sessionProjectionPlugin))
+  await ctx.plugin(asPlugin(systemPromptPlugin), {
     includeHarnessIdentity: false,
     includeRuntimeContext: false,
     personaPrefix:
       'You are SceneMill Creative Copilot for script refinement, character/asset checks, and storyboard production.',
   })
-  ctx.plugin(toolsPlugin)
-  ctx.plugin(tokenMeterPlugin)
-  ctx.plugin(compactionPlugin)
-  ctx.plugin(agentPlugin)
-  ctx.plugin(agentLoopPlugin, { maxParallelToolCalls: 6, agents: [] })
+  await ctx.plugin(asPlugin(toolsPlugin))
+  await ctx.plugin(asPlugin(tokenMeterPlugin))
+  await ctx.plugin(asPlugin(compactionPlugin))
+  await ctx.plugin(asPlugin(agentPlugin))
+  await ctx.plugin(asPlugin(agentLoopPlugin), { maxParallelToolCalls: 6, agents: [] })
 
   let persistence
   let llmState
-  ctx.plugin({
+  await ctx.plugin({
     name: 'scenemill-session-http',
     apply(c) {
       persistence = applySessionHttp(c, {
@@ -58,8 +70,8 @@ export async function startSceneMillWorker(options = {}) {
       })
     },
   })
-  ctx.plugin(checkpointPolicyPlugin)
-  ctx.plugin({
+  await ctx.plugin(asPlugin(checkpointPolicyPlugin))
+  await ctx.plugin({
     name: 'scenemill-llm-adapters',
     inject: ['llm'],
     apply(c) {
@@ -69,14 +81,12 @@ export async function startSceneMillWorker(options = {}) {
       })
     },
   })
-  ctx.plugin({
+  await ctx.plugin({
     name: 'scenemill-budget-guard',
     apply(c) {
       applyBudgetGuard(c, { defaultMaxSteps: options.defaultMaxSteps ?? 12 })
     },
   })
-
-  await ctx.start()
 
   const worker = new SceneMillHttpWorker(ctx, {
     port: options.port ?? Number(process.env.WORKER_PORT ?? 3100),
@@ -100,7 +110,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const shutdown = async (signal) => {
     console.error(`[scenemill-dsh-worker] received ${signal}, draining active sessions...`)
     await worker.drainAndClose()
-    await ctx.stop()
+    await ctx.fiber.dispose()
     process.exit(0)
   }
   process.on('SIGTERM', () => void shutdown('SIGTERM'))

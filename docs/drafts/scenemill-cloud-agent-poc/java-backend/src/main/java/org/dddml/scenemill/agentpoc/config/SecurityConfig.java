@@ -1,5 +1,6 @@
 package org.dddml.scenemill.agentpoc.config;
 
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -38,6 +39,10 @@ public class SecurityConfig {
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
+                        // `SseEmitter` completion re-enters the chain on an ASYNC dispatch
+                        // with an already-committed response. The initial request was
+                        // authenticated; re-authorizing here only truncates the stream.
+                        .dispatcherTypeMatchers(DispatcherType.ASYNC, DispatcherType.ERROR).permitAll()
                         .requestMatchers("/actuator/health", "/actuator/info", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
                         .requestMatchers("/mcp", "/internal/agent/llm/**").permitAll()
                         .requestMatchers("/internal/v1/persistence/**").hasRole("INTERNAL_WORKER")

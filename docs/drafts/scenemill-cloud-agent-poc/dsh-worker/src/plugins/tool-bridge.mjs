@@ -72,6 +72,12 @@ export async function registerScopedScenemillTools(agentCtx, options) {
       schema: {
         type: 'object',
         required: ['proposalId', 'status', 'storyboardPanelId', 'publicModelId'],
+        properties: {
+          proposalId: { type: 'string' },
+          status: { type: 'string' },
+          storyboardPanelId: { type: 'string' },
+          publicModelId: { type: 'string' },
+        },
       },
       render(_args, value) {
         return [{

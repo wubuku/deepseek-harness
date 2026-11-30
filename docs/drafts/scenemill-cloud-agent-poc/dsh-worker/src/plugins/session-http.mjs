@@ -17,16 +17,19 @@ import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 const LIVE_WRITE_BATCH_DELAY_MS = 150
 
 class HttpSessionHandle {
-  #chain = Promise.resolve()
-  #closing
-  #buffered = []
-  #batchTimer
-  #drainPaused = false
-  #draining
-  #cursor
-  #materialized
-  #generation
-  #tenantId
+  // Cordis resolves service methods through a proxy. ECMAScript `#private` fields
+  // fail the receiver brand check on that proxy, so these stay soft-private, as in
+  // the upstream persistence backends.
+  _chain = Promise.resolve()
+  _closing
+  _buffered = []
+  _batchTimer
+  _drainPaused = false
+  _draining
+  _cursor
+  _materialized
+  _generation
+  _tenantId
 
   constructor(storage, id, header, access, state) {
     this.storage = storage
@@ -34,53 +37,53 @@ class HttpSessionHandle {
     this.header = header
     this.access = access
     this.inheritedEventCount = SessionLogOffset(state.inheritedEventCount ?? 0)
-    this.#cursor = state.cursor ?? 0
-    this.#materialized = Boolean(state.materialized)
-    this.#generation = state.generation ?? 1
-    this.#tenantId = state.tenantId
+    this._cursor = state.cursor ?? 0
+    this._materialized = Boolean(state.materialized)
+    this._generation = state.generation ?? 1
+    this._tenantId = state.tenantId
   }
 
   get generation() {
-    return this.#generation
+    return this._generation
   }
 
   async read(offset = 0, length = Number.MAX_SAFE_INTEGER, options) {
-    this.#assertOpen('read')
+    this._assertOpen('read')
     options?.signal?.throwIfAborted()
-    if (!this.#materialized && this.access === 'write') {
+    if (!this._materialized && this.access === 'write') {
       return { eventState: 'detached', events: [] }
     }
-    const events = await this.storage.fetchEvents(this.id, this.#tenantId, offset, length, options?.signal)
+    const events = await this.storage.fetchEvents(this.id, this._tenantId, offset, length, options?.signal)
     validateStoredEvents(this.header, events)
     return { eventState: 'detached', events }
   }
 
   async append(events, options) {
-    this.#assertOpen('append')
+    this._assertOpen('append')
     const batch = materializeAppendBatch(events)
-    return this.#run('append', async () => {
+    return this._run('append', async () => {
       options?.signal?.throwIfAborted()
-      await this.#persistContiguous(batch)
+      await this._persistContiguous(batch)
     })
   }
 
   flush(options) {
-    return this.#run('flush', async () => {
+    return this._run('flush', async () => {
       options?.signal?.throwIfAborted()
       if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'flush')
-      if (!this.#materialized) {
+      if (!this._materialized) {
         await this.storage.materializeHeader({
           id: this.id,
-          tenantId: this.#tenantId,
-          generation: this.#generation,
+          tenantId: this._tenantId,
+          generation: this._generation,
         })
-        this.#materialized = true
+        this._materialized = true
       }
     })
   }
 
   close() {
-    return (this.#closing ??= (async () => {
+    return (this._closing ??= (async () => {
       let drainFailure
       for (;;) {
         try {
@@ -89,14 +92,14 @@ class HttpSessionHandle {
           drainFailure = err
           break
         }
-        await this.#chain
-        if (this.#buffered.length === 0) break
+        await this._chain
+        if (this._buffered.length === 0) break
       }
-      await this.#chain
+      await this._chain
       let releaseFailure
       if (this.access === 'write') {
         try {
-          await this.storage.releaseLease(this.id, this.#tenantId, this.#generation)
+          await this.storage.releaseLease(this.id, this._tenantId, this._generation)
         } catch (err) {
           releaseFailure = err
         }
@@ -115,77 +118,77 @@ class HttpSessionHandle {
   }
 
   enqueueLive(event, onError) {
-    this.#buffered.push(structuredClone(event))
-    if (this.#batchTimer !== undefined || this.#drainPaused) return
-    this.#batchTimer = setTimeout(() => {
-      this.#batchTimer = undefined
+    this._buffered.push(structuredClone(event))
+    if (this._batchTimer !== undefined || this._drainPaused) return
+    this._batchTimer = setTimeout(() => {
+      this._batchTimer = undefined
       this.drainLive().catch(onError)
     }, LIVE_WRITE_BATCH_DELAY_MS)
   }
 
   drainLive() {
-    return (this.#draining ??= this.#drainBuffered().finally(() => {
-      this.#draining = undefined
+    return (this._draining ??= this._drainBuffered().finally(() => {
+      this._draining = undefined
     }))
   }
 
-  async #drainBuffered() {
-    if (this.#batchTimer !== undefined) {
-      clearTimeout(this.#batchTimer)
-      this.#batchTimer = undefined
+  async _drainBuffered() {
+    if (this._batchTimer !== undefined) {
+      clearTimeout(this._batchTimer)
+      this._batchTimer = undefined
     }
-    this.#drainPaused = false
-    while (this.#buffered.length > 0) {
-      await this.#enqueueChain(async () => {
-        const batch = this.#buffered.splice(0)
+    this._drainPaused = false
+    while (this._buffered.length > 0) {
+      await this._enqueueChain(async () => {
+        const batch = this._buffered.splice(0)
         try {
-          await this.#persistContiguous(materializeAppendBatch(batch))
+          await this._persistContiguous(materializeAppendBatch(batch))
         } catch (err) {
-          this.#buffered = batch.concat(this.#buffered)
-          this.#drainPaused = true
+          this._buffered = batch.concat(this._buffered)
+          this._drainPaused = true
           throw err
         }
       })
     }
   }
 
-  async #persistContiguous(batch) {
+  async _persistContiguous(batch) {
     if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'append')
     if (batch.length === 0) return
-    assertContiguous(this.id, batch, this.#cursor)
+    assertContiguous(this.id, batch, this._cursor)
     await this.storage.appendEvents({
       id: this.id,
-      tenantId: this.#tenantId,
-      generation: this.#generation,
+      tenantId: this._tenantId,
+      generation: this._generation,
       events: batch,
     })
-    this.#materialized = true
-    this.#cursor += batch.length
+    this._materialized = true
+    this._cursor += batch.length
   }
 
-  #enqueueChain(op) {
-    const next = this.#chain.then(op)
-    this.#chain = next.catch(() => {})
+  _enqueueChain(op) {
+    const next = this._chain.then(op)
+    this._chain = next.catch(() => {})
     return next
   }
 
-  #run(operation, op) {
-    this.#assertOpen(operation)
-    return this.#enqueueChain(async () => {
-      this.#assertOpen(operation)
+  _run(operation, op) {
+    this._assertOpen(operation)
+    return this._enqueueChain(async () => {
+      this._assertOpen(operation)
       return op()
     })
   }
 
-  #assertOpen(operation) {
-    if (this.#closing !== undefined) throw new SessionHandleClosedError(this.id, operation)
+  _assertOpen(operation) {
+    if (this._closing !== undefined) throw new SessionHandleClosedError(this.id, operation)
   }
 }
 
 export class HttpSessionPersistence extends SessionPersistence {
-  #writers = new Map()
-  #openHandles = new Set()
-  #sessionScopes = new Map()
+  _writers = new Map()
+  _openHandles = new Set()
+  _sessionScopes = new Map()
 
   constructor(ctx, config) {
     super(ctx)
@@ -196,15 +199,15 @@ export class HttpSessionPersistence extends SessionPersistence {
   }
 
   bindTurnScope(sessionId, scope) {
-    this.#sessionScopes.set(sessionId, scope)
+    this._sessionScopes.set(sessionId, scope)
   }
 
   clearTurnScope(sessionId) {
-    this.#sessionScopes.delete(sessionId)
+    this._sessionScopes.delete(sessionId)
   }
 
-  #scopeFor(sessionId) {
-    return this.#sessionScopes.get(sessionId) ?? {
+  _scopeFor(sessionId) {
+    return this._sessionScopes.get(sessionId) ?? {
       tenantId: 'default-tenant',
       projectId: 'default-project',
       ownerUserId: 'system',
@@ -215,11 +218,11 @@ export class HttpSessionPersistence extends SessionPersistence {
   async create(header, options) {
     options?.signal?.throwIfAborted()
     const snapshot = materializeCreateHeader(header)
-    if (this.#writers.has(snapshot.id)) {
+    if (this._writers.has(snapshot.id)) {
       throw new SessionAlreadyExistsError(snapshot.id)
     }
-    const scope = this.#scopeFor(snapshot.id)
-    const res = await this.#request('POST', '/sessions', scope.tenantId, {
+    const scope = this._scopeFor(snapshot.id)
+    const res = await this._request('POST', '/sessions', scope.tenantId, {
       sessionId: snapshot.id,
       projectId: scope.projectId,
       ownerUserId: scope.ownerUserId,
@@ -241,17 +244,17 @@ export class HttpSessionPersistence extends SessionPersistence {
       generation: data.generation,
       tenantId: scope.tenantId,
     })
-    this.#adopt(handle)
+    this._adopt(handle)
     return handle
   }
 
   async open(id, access, options) {
     options?.signal?.throwIfAborted()
-    if (access === 'write' && this.#writers.has(id)) {
+    if (access === 'write' && this._writers.has(id)) {
       throw new SessionAlreadyOwnedError(id)
     }
-    const scope = this.#scopeFor(id)
-    const res = await this.#request('POST', `/sessions/${encodeURIComponent(id)}/open`, scope.tenantId, {
+    const scope = this._scopeFor(id)
+    const res = await this._request('POST', `/sessions/${encodeURIComponent(id)}/open`, scope.tenantId, {
       access,
       workerId: this.workerId,
       expectedGeneration: scope.ownerGeneration,
@@ -269,13 +272,13 @@ export class HttpSessionPersistence extends SessionPersistence {
       generation: data.generation,
       tenantId: scope.tenantId,
     })
-    this.#adopt(handle)
+    this._adopt(handle)
     return handle
   }
 
   async flush() {
     const errors = []
-    for (const writer of [...this.#writers.values()]) {
+    for (const writer of [...this._writers.values()]) {
       try {
         await writer.drainLive()
         await writer.flush()
@@ -289,8 +292,8 @@ export class HttpSessionPersistence extends SessionPersistence {
 
   async stat(id, options) {
     options?.signal?.throwIfAborted()
-    const scope = this.#scopeFor(id)
-    const res = await this.#request('GET', `/sessions/${encodeURIComponent(id)}`, scope.tenantId, undefined, options?.signal)
+    const scope = this._scopeFor(id)
+    const res = await this._request('GET', `/sessions/${encodeURIComponent(id)}`, scope.tenantId, undefined, options?.signal)
     if (res.status === 404) return undefined
     if (!res.ok) throw new Error(`persistence stat failed (${res.status}): ${await res.text()}`)
     const data = await res.json()
@@ -304,7 +307,7 @@ export class HttpSessionPersistence extends SessionPersistence {
 
   async list(options) {
     options?.signal?.throwIfAborted()
-    const res = await this.#request('GET', '/sessions', 'default-tenant', undefined, options?.signal)
+    const res = await this._request('GET', '/sessions', 'default-tenant', undefined, options?.signal)
     if (!res.ok) throw new Error(`persistence list failed (${res.status}): ${await res.text()}`)
     const items = await res.json()
     return items.map((item) => ({
@@ -317,7 +320,7 @@ export class HttpSessionPersistence extends SessionPersistence {
 
   async fetchEvents(id, tenantId, offset, length, signal) {
     const qs = `?offset=${encodeURIComponent(offset)}&limit=${encodeURIComponent(Math.min(length, 10000))}`
-    const res = await this.#request('GET', `/sessions/${encodeURIComponent(id)}/events${qs}`, tenantId, undefined, signal)
+    const res = await this._request('GET', `/sessions/${encodeURIComponent(id)}/events${qs}`, tenantId, undefined, signal)
     if (res.status === 404) throw new SessionPersistenceNotFoundError(id)
     if (!res.ok) throw new Error(`persistence read failed (${res.status}): ${await res.text()}`)
     const data = await res.json()
@@ -325,7 +328,7 @@ export class HttpSessionPersistence extends SessionPersistence {
   }
 
   async materializeHeader(payload) {
-    const res = await this.#request('POST', `/sessions/${encodeURIComponent(payload.id)}/flush`, payload.tenantId, {
+    const res = await this._request('POST', `/sessions/${encodeURIComponent(payload.id)}/flush`, payload.tenantId, {
       workerId: this.workerId,
       generation: payload.generation,
     })
@@ -336,7 +339,7 @@ export class HttpSessionPersistence extends SessionPersistence {
   }
 
   async appendEvents(payload) {
-    const res = await this.#request('POST', `/sessions/${encodeURIComponent(payload.id)}/events`, payload.tenantId, {
+    const res = await this._request('POST', `/sessions/${encodeURIComponent(payload.id)}/events`, payload.tenantId, {
       workerId: this.workerId,
       generation: payload.generation,
       events: payload.events,
@@ -348,7 +351,7 @@ export class HttpSessionPersistence extends SessionPersistence {
   }
 
   async releaseLease(id, tenantId, generation) {
-    const res = await this.#request('POST', `/sessions/${encodeURIComponent(id)}/release`, tenantId, {
+    const res = await this._request('POST', `/sessions/${encodeURIComponent(id)}/release`, tenantId, {
       workerId: this.workerId,
       generation,
     })
@@ -357,27 +360,27 @@ export class HttpSessionPersistence extends SessionPersistence {
     }
   }
 
-  #adopt(handle) {
-    this.#openHandles.add(handle)
-    if (handle.access === 'write') this.#writers.set(handle.id, handle)
+  _adopt(handle) {
+    this._openHandles.add(handle)
+    if (handle.access === 'write') this._writers.set(handle.id, handle)
   }
 
   releaseHandle(handle) {
-    this.#openHandles.delete(handle)
-    if (handle.access === 'write' && this.#writers.get(handle.id) === handle) {
-      this.#writers.delete(handle.id)
+    this._openHandles.delete(handle)
+    if (handle.access === 'write' && this._writers.get(handle.id) === handle) {
+      this._writers.delete(handle.id)
     }
   }
 
   installLiveRouting(ctx) {
     return ctx.effect(() => {
       const offEvent = ctx.on('session/event', (session, event) => {
-        this.#writers.get(session.id)?.enqueueLive(event, (err) => {
+        this._writers.get(session.id)?.enqueueLive(event, (err) => {
           ctx.logger.warn(`session-http: background write failed for ${session.id}: ${String(err)}`)
         })
       })
       const offFlush = ctx.on('session/flush', (session) => {
-        const writer = this.#writers.get(session.id)
+        const writer = this._writers.get(session.id)
         if (!writer) return undefined
         return (async () => {
           await writer.drainLive()
@@ -385,7 +388,7 @@ export class HttpSessionPersistence extends SessionPersistence {
         })()
       })
       const offDisposed = ctx.on('session/disposed', (session) => {
-        const writer = this.#writers.get(session.id)
+        const writer = this._writers.get(session.id)
         if (!writer) return
         writer.close().catch((err) => {
           ctx.logger.warn(`session-http: close drain failed for ${session.id}: ${String(err)}`)
@@ -395,14 +398,14 @@ export class HttpSessionPersistence extends SessionPersistence {
         offEvent()
         offFlush()
         offDisposed()
-        for (const handle of [...this.#openHandles]) {
+        for (const handle of [...this._openHandles]) {
           await handle.close().catch(() => {})
         }
       }
     }, 'scenemill-session-http live routing')
   }
 
-  async #request(method, path, tenantId, body, signal) {
+  async _request(method, path, tenantId, body, signal) {
     return this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
       headers: {

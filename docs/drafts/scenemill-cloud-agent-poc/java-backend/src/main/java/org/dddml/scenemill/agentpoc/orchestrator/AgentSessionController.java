@@ -90,7 +90,22 @@ public class AgentSessionController {
                         emitter.complete();
                     }
                 },
-                err -> emitter.completeWithError(err),
+                err -> {
+                    // A Worker that dies mid-Turn (restart, OOM kill, eviction) closes the
+                    // NDJSON stream. Report that as a typed frame the client can render and
+                    // retry; propagating the transport error would surface a 500 after the
+                    // SSE response has already started.
+                    try {
+                        emitter.send(SseEmitter.event().name("agent").data(
+                                Map.of("type", "turn_error", "sessionId", sessionId,
+                                        "code", "WORKER_UNAVAILABLE",
+                                        "message", "DSH Worker stream closed before the Turn finished; "
+                                                + "durable events recorded so far can be replayed")));
+                    } catch (IOException ignored) {
+                        // The browser is already gone; nothing to deliver.
+                    }
+                    emitter.complete();
+                },
                 emitter::complete
         );
         return emitter;
