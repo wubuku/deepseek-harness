@@ -74,6 +74,17 @@ peak_rss_mib() {
   }' "$1" | sort -n | tail -1
 }
 
+# Stream worker RSS while the given PID runs, so a sub-second burst cannot be
+# missed by polling. `docker stats --no-stream` in a sleep loop loses samples
+# whenever the daemon is slow to answer.
+start_mem_sampling() {
+  local log_file="$1" watch_pid="$2"
+  while kill -0 "${watch_pid}" 2>/dev/null; do
+    docker stats --no-stream --format '{{.MemUsage}}' "${WORKER}" >> "${log_file}" 2>/dev/null
+    sleep 0.2
+  done
+}
+
 run_turn_async() {
   local out_file="$1" code_file="$2" session_id="$3" jwt="$4"
   curl -s -N -X POST "${JAVA_BASE}/api/agent/sessions/${session_id}/turns" \
@@ -123,14 +134,6 @@ for i in $(seq 1 "${BURST}"); do
 done
 
 echo "[4/5] Phase B: ${TENANTS} tenants x ${PER_TENANT} concurrent Turns (= $(( TENANTS * PER_TENANT )))..."
-(
-  while :; do
-    docker stats --no-stream --format '{{.MemUsage}}' "${WORKER}" >> "${TMP_DIR}/mem.log" 2>/dev/null
-    sleep 1
-  done
-) &
-STATS_PID=$!
-
 MULTI_BASE="sess_mt_$(date +%s)"
 MULTI_PIDS=""
 EXPECTED_TOTAL=$(( TENANTS * PER_TENANT ))
@@ -141,9 +144,17 @@ for t in $(seq 1 "${TENANTS}"); do
     MULTI_PIDS="${MULTI_PIDS} $!"
   done
 done
+
+echo " -> launching ${EXPECTED_TOTAL} Turns with RSS sampling"
+SAMPLER_PID=""
+start_mem_sampling "${TMP_DIR}/mem.log" $$ &
+SAMPLER_PID=$!
+
 for pid in ${MULTI_PIDS}; do wait "${pid}" || true; done
-kill "${STATS_PID}" 2>/dev/null || true
-wait "${STATS_PID}" 2>/dev/null || true
+# Stop the sampler's process group; SIGTERM to the subshell alone would leave
+# its `docker stats` child sampling forever.
+kill "${SAMPLER_PID}" 2>/dev/null || true
+wait "${SAMPLER_PID}" 2>/dev/null || true
 
 COMPLETED=0
 for t in $(seq 1 "${TENANTS}"); do
@@ -160,6 +171,16 @@ test "${COMPLETED}" -eq "${EXPECTED_TOTAL}" || { echo "FAIL: only ${COMPLETED}/$
 
 PEAK_MIB="$(peak_rss_mib "${TMP_DIR}/mem.log")"
 echo " -> ${COMPLETED}/${EXPECTED_TOTAL} Turns completed; peak worker RSS ${PEAK_MIB} MiB"
+test -n "${PEAK_MIB}" || { echo "FAIL: no RSS samples collected during Phase B"; exit 1; }
+test "${COMPLETED}" -eq "${EXPECTED_TOTAL}"
+node -e '
+const peak = Number(process.argv[1]);
+const limit = Number(process.argv[2]);
+if (!(peak > 0) || peak >= limit) {
+  console.error(`FAIL: peak worker RSS ${peak} MiB must stay below the ${limit} MiB budget`);
+  process.exit(1);
+}
+' "${PEAK_MIB}" 256
 
 echo "[5/5] Idle eviction (${IDLE_EVICT_WAIT_SECONDS}s), then slot-release check on the Phase A tenant..."
 sleep "${IDLE_EVICT_WAIT_SECONDS}"
