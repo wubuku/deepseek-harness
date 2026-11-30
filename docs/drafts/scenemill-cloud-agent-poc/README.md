@@ -69,10 +69,11 @@ node --test docs/drafts/scenemill-cloud-agent-poc/dsh-worker/src/test/worker-smo
 cd docs/drafts/scenemill-cloud-agent-poc/java-backend
 mvn clean test -Dscenemill.test.postgres-image=postgres:16
 
-# 3. Docker Compose 一键联调与硬断言验收
+# 3. Docker Compose 一键联调、硬断言验收与并发限流压测
 cd ..
 docker compose up --build -d
 bash scripts/verify-e2e.sh
+bash scripts/verify-concurrency.sh 4 5
 docker compose down -v
 ```
 
@@ -119,3 +120,11 @@ docker compose down -v
 按 [PRODUCTION-READINESS-PLAN.md](PRODUCTION-READINESS-PLAN.md) 实现并通过宿主机全量实测（V2 迁移 + HS256 真认证 + EPP + 强类型 DTO、持久化与多副本取消硬化、真实 LLM 代理 + 计费账本 + 限流 + Tier 2 CAS + SSE 续传、可观测性 + 精简镜像 + 9 步 E2E）。完整验证数据与修复记录见该文档 §10。
 
 关键实测：Worker 离线回归 7/7；Java 测试 15/15（真实 PG16 + V2 迁移）；`verify-e2e.sh` 9/9 硬断言全绿；新增 `scripts/verify-concurrency.sh 20` 验证 20 并发 Turn 2.1s 完成、峰值 RSS 51.3 MiB、回收后 `activeHandles: 0`；SIGTERM 优雅关停 2.2s；硬杀后冷恢复事件链连续；Worker 镜像 179 MB（多阶段构建自动推导闭包，替代手工 COPY 清单——原清单漏掉 19 个传递依赖导致容器启动 `ERR_MODULE_NOT_FOUND`，已修复）。
+
+### 并发限流审查修复轮（2026-12-01）
+
+审查发现单租户并发限流存在 TOCTOU 绕过：限流原本只查 PG 租约，而租约由 Worker 事后写入，突发请求全部绕过 5 并发上限。已改为在派发 Worker 之前用进程内 `ConcurrentHashMap` CAS 原子占坑（`acquireSlotOrThrow`），DB 租约数作 `Math.max` 双重护栏，超限即 429 `RATE_LIMIT_EXCEEDED`；`TurnSlot` 幂等释放覆盖 Worker 流完成/异常、SSE 生命周期与同步异常全部路径。
+
+`verify-concurrency.sh` 重写为两段硬断言：单租户 10 并发必须恰好 ≤5 放行且 ≥1 个 429，空闲回收后同租户 follow-up 必须重新 200（证明槽位零泄漏）；4 租户 × 5 并发 20 Turn 全部完成、峰值 RSS 按单位自适应换算、65s 后 `activeHandles: 0`。
+
+实测：Worker 回归 7/7；Java **19/19**（新增 `TurnRateLimitAndBudgetGuardTest`：并发 10 恰好 5 成功/5 拒绝）；E2E 9/9；单租户突发 admitted=5 / rejected=5（拒绝日志 `localInFlight=5 dbActiveLeases=0`）；4×5 并发 20/20 完成、峰值 RSS 58.4 MiB；同租户 follow-up 200。`stage-runtime.mjs` 同步加固：双引号与动态 `import()` 识别、外部包传递依赖递归展开（缺失即 fail-fast）、镜像排除 `src/test`。详细数据见 [PRODUCTION-READINESS-PLAN.md](PRODUCTION-READINESS-PLAN.md) §10。

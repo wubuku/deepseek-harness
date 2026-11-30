@@ -277,9 +277,10 @@
 | 验证项 | 命令 | 结果 |
 | --- | --- | --- |
 | Worker 离线回归 | `node --test dsh-worker/src/test/worker-smoke.test.mjs` | 7/7 通过，进程 1.9s 正常退出 |
-| Java 全量测试 | `mvn clean test -Dscenemill.test.postgres-image=postgres:16`（JDK 21） | 15/15 通过，7 个测试套全绿，真实 PG16.13 + V1/V2 迁移 |
+| Java 全量测试 | `mvn clean test -Dscenemill.test.postgres-image=postgres:16`（JDK 21） | 初测 15/15；审查修复轮后 **19/19**（新增 `TurnRateLimitAndBudgetGuardTest` 4 项） |
 | 全链路 E2E | `docker compose up --build -d && bash scripts/verify-e2e.sh` | 9/9 硬断言全绿，`Production-hardened E2E verification passed!` |
-| 并发压测 | `bash scripts/verify-concurrency.sh 20`（新增脚本） | 20/20 并发 Turn 2.1s 完成，峰值 RSS 51.26 MiB，回收后 `activeHandles: 0` |
+| 并发压测 | 初版 `verify-concurrency.sh 20` | 20/20 并发 Turn 2.1s 完成，峰值 RSS 51.26 MiB，回收后 `activeHandles: 0`（提交 `195a307061`、`3c5bb35bf5`） |
+| 两段式并发限流压测 | `bash scripts/verify-concurrency.sh 4 5`（本轮重写） | 单租户 10 并发：admitted=5 / rejected_429=5；4×5=20 多租户全部完成，峰值 RSS 58.44 MiB；65s 回收后 `activeHandles: 0`；同租户 follow-up 200（槽位零泄漏） |
 | 优雅重启 | `docker restart scenemill-dsh-worker` | 2.19s 完成，SIGTERM 排空 → 重新监听，无挂起 |
 | 硬杀冷恢复 | `docker kill -9` → `docker start` | 同一 Session 从 PG 重放续跑，事件链连续（seq 59 → 66） |
 | Worker 镜像 | `docker images` | **179 MB**（修复前 399 MB，-55%） |
@@ -303,5 +304,22 @@
 
 - RSS 采样循环用 `sleep 0.25`，且 `docker stats` 慢于采样间隔，导致后台循环永不退出、`trap rm -rf` 与其竞争。改为 `sleep 1` 并在 cleanup 中显式 kill 后台 job。
 - 20 个 Turn 用子 shell 包 curl + `wait`（无参数）会等所有后台 job（含采样循环）。改为记录具体 PID 并逐个 wait。
+
+**修复：租户并发限流 TOCTOU 绕过（P1，2026-12-01 审查轮）**
+
+- **证据**：`application.yml` 配置 `max-concurrent-turns-per-tenant: 5`，但 `verify-concurrency.sh` 对同一租户突发 20 个 Turn 全部 200、零 429。根因：`checkOrThrow` 仅查询 PG `agent_session_lease`，而租约由 Worker 回调持久化网关写入，突发请求在毫秒窗口全部绕过。
+- **修复**（提交见 10.3）：`TurnRateLimitAndBudgetGuard` 新增 `acquireSlotOrThrow(tenantId)`——进程内 `ConcurrentHashMap<String, AtomicInteger>` CAS 原子占坑，并与 DB `countActiveLeasesForTenant` 取 `Math.max` 双重护栏；超限抛 `RateLimitExceededException`（429 `RATE_LIMIT_EXCEEDED`）。返回 `TurnSlot implements AutoCloseable`（`AtomicBoolean` 幂等释放）。`AgentSessionController.runTurn` 在 Worker 流 complete/error、SSE onCompletion/onTimeout/onError、以及同步异常全部路径上幂等释放。
+- **回归**：`TurnRateLimitAndBudgetGuardTest` 4 项——同一租户并发 10 次 acquire 恰好 5 成功/5 抛限流、DB 租约数计入护栏、预算失败释放已占坑位、分离槽 close 幂等。
+- **实测**：单租户 10 并发 admitted=5 / rejected_429=5；拒绝日志 `localInFlight=5 dbActiveLeases=0` 证明拦截来自入口占坑而非事后租约查询。
+
+### 10.3 审查修复轮（2026-12-01）
+
+| 修复 | 内容 | 提交 |
+| --- | --- | --- |
+| 运行时闭包自动推导（P1 级生产缺陷） | Worker 镜像手工 COPY 清单漂移导致容器启动即 `ERR_MODULE_NOT_FOUND`；改为 `stage-runtime.mjs` 从 import 自动推导 32 包闭包，多阶段构建 | `195a307061` |
+| 并发压测脚本与首轮实测记录 | 新增 `verify-concurrency.sh`，修复采样循环/等待语义两处卡死；账本更新 | `3c5bb35bf5` |
+| 租户限流 TOCTOU 根治（本轮 P1） | 入口原子占坑 + 全路径幂等释放 + DB 双重护栏 + 4 项并发回归 | `40578c1a49` |
+| `stage-runtime.mjs` 边界加固（本轮 P2） | import 正则兼容双引号与动态 `import()`；外部包传递依赖递归展开（不可解析即 fail-fast）；镜像排除 `src/test` | `b92e50ed24` |
+| 两段式限流压测与账本追溯（本轮 P3） | 单租户 429 硬断言 + 释放验证；4×5 多租户压测 + 单位自适应 RSS 换算；`KEEP_TMP` 取证开关 | `e68aaba438` |
 
 **下一步恢复入口**：无阻塞项。可按主仓接入流程评审后合并。
