@@ -280,7 +280,7 @@
 | Java 全量测试 | `mvn clean test -Dscenemill.test.postgres-image=postgres:16`（JDK 21） | 初测 15/15；审查修复轮后 **19/19**（新增 `TurnRateLimitAndBudgetGuardTest` 4 项） |
 | 全链路 E2E | `docker compose up --build -d && bash scripts/verify-e2e.sh` | 9/9 硬断言全绿，`Production-hardened E2E verification passed!` |
 | 并发压测 | 初版 `verify-concurrency.sh 20` | 20/20 并发 Turn 2.1s 完成，峰值 RSS 51.26 MiB，回收后 `activeHandles: 0`（提交 `195a307061`、`3c5bb35bf5`） |
-| 两段式并发限流压测 | `bash scripts/verify-concurrency.sh 4 5`（本轮重写） | 单租户 10 并发：admitted=5 / rejected_429=5；4×5=20 多租户全部完成，峰值 RSS 58.44 MiB；65s 回收后 `activeHandles: 0`；同租户 follow-up 200（槽位零泄漏） |
+| 两段式并发限流压测 | `bash scripts/verify-concurrency.sh 4 5`（本轮重写） | 单租户 10 并发：admitted=5 / rejected_429=5；4×5=20 多租户全部完成，峰值 RSS **51.41 MiB**；65s 回收后 `activeHandles: 0`；同租户 follow-up 200（槽位零泄漏） |
 | 优雅重启 | `docker restart scenemill-dsh-worker` | 2.19s 完成，SIGTERM 排空 → 重新监听，无挂起 |
 | 硬杀冷恢复 | `docker kill -9` → `docker start` | 同一 Session 从 PG 重放续跑，事件链连续（seq 59 → 66） |
 | Worker 镜像 | `docker images` | **179 MB**（修复前 399 MB，-55%） |
@@ -321,5 +321,7 @@
 | 租户限流 TOCTOU 根治（本轮 P1） | 入口原子占坑 + 全路径幂等释放 + DB 双重护栏 + 4 项并发回归 | `40578c1a49` |
 | `stage-runtime.mjs` 边界加固（本轮 P2） | import 正则兼容双引号与动态 `import()`；外部包传递依赖递归展开（不可解析即 fail-fast）；镜像排除 `src/test` | `b92e50ed24` |
 | 两段式限流压测与账本追溯（本轮 P3） | 单租户 429 硬断言 + 释放验证；4×5 多租户压测 + 单位自适应 RSS 换算；`KEEP_TMP` 取证开关 | `e68aaba438` |
+| 压测采样器泄漏与峰值缺失修复 | 采样循环改按探针 PID 后台运行并显式终止，峰值断言存在且 < 256 MiB | `77cdbb1ef9` |
+| 账本与 README 指标同步 | §10.1 填入 19/19 与 51.41 MiB 等最终实测 | `1fde867e62` |
 
 **下一步恢复入口**：无阻塞项。可按主仓接入流程评审后合并。

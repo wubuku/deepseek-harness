@@ -119,7 +119,7 @@ docker compose down -v
 
 按 [PRODUCTION-READINESS-PLAN.md](PRODUCTION-READINESS-PLAN.md) 实现并通过宿主机全量实测（V2 迁移 + HS256 真认证 + EPP + 强类型 DTO、持久化与多副本取消硬化、真实 LLM 代理 + 计费账本 + 限流 + Tier 2 CAS + SSE 续传、可观测性 + 精简镜像 + 9 步 E2E）。完整验证数据与修复记录见该文档 §10。
 
-关键实测：Worker 离线回归 7/7；Java 测试 15/15（真实 PG16 + V2 迁移）；`verify-e2e.sh` 9/9 硬断言全绿；新增 `scripts/verify-concurrency.sh 20` 验证 20 并发 Turn 2.1s 完成、峰值 RSS 51.3 MiB、回收后 `activeHandles: 0`；SIGTERM 优雅关停 2.2s；硬杀后冷恢复事件链连续；Worker 镜像 179 MB（多阶段构建自动推导闭包，替代手工 COPY 清单——原清单漏掉 19 个传递依赖导致容器启动 `ERR_MODULE_NOT_FOUND`，已修复）。
+关键实测：Worker 离线回归 7/7；Java 测试 19/19（真实 PG16 + V2 迁移）；`verify-e2e.sh` 9/9 硬断言全绿；两段式并发压测（单租户 429 限流 + 4×5 多租户 20 并发）峰值 RSS 51.41 MiB、回收后 `activeHandles: 0`；SIGTERM 优雅关停 2.2s；硬杀后冷恢复事件链连续；Worker 镜像 179 MB（多阶段构建自动推导闭包，替代手工 COPY 清单——原清单漏掉 19 个传递依赖导致容器启动 `ERR_MODULE_NOT_FOUND`，已修复）。
 
 ### 并发限流审查修复轮（2026-12-01）
 
