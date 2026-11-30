@@ -4,17 +4,21 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.dddml.scenemill.agentpoc.auth.DelegatedTokenService;
 import org.dddml.scenemill.agentpoc.config.AgentPocProperties;
 import org.dddml.scenemill.agentpoc.llm.InternalLlmProxyController;
-import org.dddml.scenemill.agentpoc.tenant.ScenemillPrincipal;
+import org.dddml.scenemill.agentpoc.llm.LlmUsageLedgerService;
+import org.dddml.scenemill.agentpoc.llm.ModelCatalog;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 
 import java.io.ByteArrayOutputStream;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 class InternalLlmProxyControllerTest {
 
@@ -33,28 +37,30 @@ class InternalLlmProxyControllerTest {
             120,
             true,
             5,
-            new java.math.BigDecimal("10000.0000"),
+            new BigDecimal("10000.0000"),
             false
     );
 
-    private final DelegatedTokenService tokenService = new DelegatedTokenService(props);
-    private final InternalLlmProxyController controller = new InternalLlmProxyController(tokenService, new ObjectMapper());
+    private final ModelCatalog modelCatalog = new ModelCatalog();
+    private final LlmUsageLedgerService ledgerService = mock(LlmUsageLedgerService.class);
+    private final InternalLlmProxyController controller =
+            new InternalLlmProxyController(modelCatalog, ledgerService, props, new ObjectMapper());
+
+    private final DelegatedTokenService.DelegatedClaims validClaims =
+            new DelegatedTokenService.DelegatedClaims("u-1", "t-1", "PRODUCER", "proj-1", "sess-1", Set.of("script"));
 
     @Test
-    void rejectsMissingOrInvalidBearerTokenWith401() throws Exception {
-        var res = controller.chatCompletions(null, Map.of("model", "deepseek-chat"));
-        assertThat(res.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    void rejectsMissingClaimsWith401AndUnregisteredModelWith400() {
+        var unauth = controller.chatCompletions(null, Map.of("model", "deepseek-chat"));
+        assertThat(unauth.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
 
-        var bad = controller.chatCompletions("Bearer invalid.jwt.token", Map.of("model", "deepseek-chat"));
-        assertThat(bad.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        var disallowed = controller.chatCompletions(validClaims, Map.of("model", "unregistered-rogue-model"));
+        assertThat(disallowed.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
     }
 
     @Test
-    void streamsOpenAiCompatibleSseWithValidDelegatedToken() throws Exception {
-        var principal = new ScenemillPrincipal("u-1", "t-1", "PRODUCER", Set.of());
-        String jwt = tokenService.issueTurnToken(principal, "proj-1", "sess-1", List.of("script"));
-
-        var res = controller.chatCompletions("Bearer " + jwt, Map.of("model", "deepseek-chat", "stream", true));
+    void streamsOpenAiCompatibleSseAndRecordsCreditsLedger() throws Exception {
+        var res = controller.chatCompletions(validClaims, Map.of("model", "deepseek-chat", "stream", true));
         assertThat(res.getStatusCode()).isEqualTo(HttpStatus.OK);
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -63,14 +69,16 @@ class InternalLlmProxyControllerTest {
         assertThat(body).contains("data: ");
         assertThat(body).contains("tenant=t-1");
         assertThat(body).contains("data: [DONE]");
+
+        verify(ledgerService).recordUsage(
+                eq("t-1"), eq("proj-1"), eq("sess-1"), eq("u-1"),
+                eq("deepseek-chat"), anyInt(), anyInt(), any(BigDecimal.class)
+        );
     }
 
     @Test
     void surfaces502OnSimulatedUpstreamFailure() {
-        var principal = new ScenemillPrincipal("u-1", "t-1", "PRODUCER", Set.of());
-        String jwt = tokenService.issueTurnToken(principal, "proj-1", "sess-1", List.of("script"));
-
-        var res = controller.chatCompletions("Bearer " + jwt, Map.of("model", "force-502-model"));
+        var res = controller.chatCompletions(validClaims, Map.of("model", "force-502-model"));
         assertThat(res.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
     }
 }

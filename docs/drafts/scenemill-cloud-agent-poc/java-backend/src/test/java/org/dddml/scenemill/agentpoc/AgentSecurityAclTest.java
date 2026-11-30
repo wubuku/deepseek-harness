@@ -4,9 +4,12 @@ import org.dddml.scenemill.agentpoc.auth.DelegatedTokenService;
 import org.dddml.scenemill.agentpoc.auth.UserJwtService;
 import org.dddml.scenemill.agentpoc.config.AgentPocProperties;
 import org.dddml.scenemill.agentpoc.config.SecurityConfig;
+import org.dddml.scenemill.agentpoc.llm.ModelCatalog;
 import org.dddml.scenemill.agentpoc.mcp.StatelessMcpController;
 import org.dddml.scenemill.agentpoc.orchestrator.AgentSessionController;
 import org.dddml.scenemill.agentpoc.orchestrator.DshWorkerClient;
+import org.dddml.scenemill.agentpoc.orchestrator.SessionStreamBroadcaster;
+import org.dddml.scenemill.agentpoc.orchestrator.TurnRateLimitAndBudgetGuard;
 import org.dddml.scenemill.agentpoc.persistence.AgentPersistenceController;
 import org.dddml.scenemill.agentpoc.persistence.AgentPersistenceService;
 import org.dddml.scenemill.agentpoc.tenant.ScenemillPrincipal;
@@ -30,13 +33,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-/**
- * Verifies real HS256 User JWT auth (rejects X-Demo-* headers), same-tenant cross-project
- * 404 ACL enforcement on cancel/replay, dual-secret internal rotation, and orthogonal
- * delegated JWT filtering on `/mcp`.
- */
 @WebMvcTest(controllers = {AgentSessionController.class, AgentPersistenceController.class, StatelessMcpController.class})
-@Import({SecurityConfig.class, UserJwtService.class, DelegatedTokenService.class})
+@Import({SecurityConfig.class, UserJwtService.class, DelegatedTokenService.class, ModelCatalog.class, SessionStreamBroadcaster.class})
 @EnableConfigurationProperties(AgentPocProperties.class)
 @ActiveProfiles("test")
 class AgentSecurityAclTest {
@@ -56,6 +54,9 @@ class AgentSecurityAclTest {
     @MockBean
     private DshWorkerClient workerClient;
 
+    @MockBean
+    private TurnRateLimitAndBudgetGuard rateLimitAndBudgetGuard;
+
     @Test
     void rejectsLegacyDemoHeadersWithoutSignedJwt() throws Exception {
         mockMvc.perform(get("/api/agent/sessions/sess-1/events")
@@ -66,7 +67,7 @@ class AgentSecurityAclTest {
     }
 
     @Test
-    void rejectsSameTenantExternalUserAcrossProjectsWith404OnReplayAndCancel() throws Exception {
+    void rejectsSameTenantExternalUserAcrossProjectsWith404OnReplayStreamAndCancel() throws Exception {
         ScenemillPrincipal external = new ScenemillPrincipal("u-ext", "tenant-A", "EXTERNAL", Set.of("proj-allowed"));
         String jwt = userJwtService.issueUserToken(external, 300);
 
@@ -79,6 +80,10 @@ class AgentSecurityAclTest {
                         .header("Authorization", "Bearer " + jwt))
                 .andExpect(status().isNotFound());
 
+        mockMvc.perform(get("/api/agent/sessions/sess-secret/stream")
+                        .header("Authorization", "Bearer " + jwt))
+                .andExpect(status().isNotFound());
+
         mockMvc.perform(post("/api/agent/sessions/sess-secret/cancel")
                         .header("Authorization", "Bearer " + jwt))
                 .andExpect(status().isNotFound());
@@ -88,31 +93,26 @@ class AgentSecurityAclTest {
     void enforcesDualSecretRotationOnInternalPersistenceAndDelegatedJwtOnMcp() throws Exception {
         when(persistenceService.statSession("tenant-A", "sess-1")).thenReturn(Optional.empty());
 
-        // Current secret accepted
         mockMvc.perform(get("/internal/v1/persistence/sessions/sess-1")
                         .header("X-Internal-Worker-Secret", "test-internal-worker-secret-32chars-minimum")
                         .header("X-Tenant-Id", "tenant-A"))
                 .andExpect(status().isNotFound());
 
-        // Previous secret accepted during rotation window
         mockMvc.perform(get("/internal/v1/persistence/sessions/sess-1")
                         .header("X-Internal-Worker-Secret", "test-previous-worker-secret-32chars-min")
                         .header("X-Tenant-Id", "tenant-A"))
                 .andExpect(status().isNotFound());
 
-        // Wrong secret rejected
         mockMvc.perform(get("/internal/v1/persistence/sessions/sess-1")
                         .header("X-Internal-Worker-Secret", "wrong-secret")
                         .header("X-Tenant-Id", "tenant-A"))
                 .andExpect(status().isUnauthorized());
 
-        // /mcp without delegated JWT rejected at SecurityFilterChain layer
         mockMvc.perform(post("/mcp")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
                 .andExpect(status().isUnauthorized());
 
-        // /mcp with valid delegated JWT passes
         var producer = new ScenemillPrincipal("u-1", "tenant-A", "PRODUCER", Set.of());
         String delegated = delegatedTokenService.issueTurnToken(producer, "proj-1", "sess-1", List.of("script"));
         mockMvc.perform(post("/mcp")

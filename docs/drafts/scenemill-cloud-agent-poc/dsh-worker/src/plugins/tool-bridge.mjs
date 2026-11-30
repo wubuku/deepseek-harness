@@ -4,20 +4,20 @@
  * - Tier 1 tools: call SceneMill's Stateless Streamable HTTP MCP Server (`/mcp`)
  *   using the CURRENT Turn's short-lived delegated token (`turnAuthRef.current`),
  *   so reused live AgentHandles never invoke `/mcp` with an expired Turn-1 token.
- * - Tier 2 tools (`propose_video_generation`): emit a structured Action Proposal
- *   and call `exec.concludeTurn()` to end the turn cleanly without hanging Promises.
+ * - Tier 2 tools (`propose_video_generation`): persist a durable `agent_proposal`
+ *   in Java (which computes authoritative credits from ModelCatalog) via
+ *   `POST /internal/v1/persistence/proposals`, emit `approval_required`, and call
+ *   `exec.concludeTurn()` to end the turn cleanly without hanging Promises.
  */
 
 import { randomUUID } from 'node:crypto'
 
-/**
- * Register per-agent SceneMill tools inside `ctx.agents.create/resume`'s `setup(agentCtx)` hook.
- * Credentials are read from `turnAuthRef.current` at call time and cleared after each Turn.
- */
 export async function registerScopedScenemillTools(agentCtx, options) {
   const {
     turnAuthRef,
     allowedDomains = ['script', 'character', 'storyboard'],
+    persistenceBaseUrl,
+    internalSecret,
     fetchImpl = globalThis.fetch,
     onProposal,
   } = options
@@ -72,7 +72,6 @@ export async function registerScopedScenemillTools(agentCtx, options) {
         publicModelId: { type: 'string' },
         durationSeconds: { type: 'integer', minimum: 1, maximum: 15 },
         visualPrompt: { type: 'string' },
-        estimatedCredits: { type: 'integer', minimum: 0 },
       },
     },
     output: {
@@ -89,20 +88,42 @@ export async function registerScopedScenemillTools(agentCtx, options) {
       render(_args, value) {
         return [{
           type: 'text',
-          text: `已生成视频提交确认提案（proposalId=${value.proposalId}），等待用户在界面确认后执行。`,
+          text: `已生成视频提交确认提案（proposalId=${value.proposalId}），预计消耗 ${value.estimatedCredits ?? '待核算'} credits，等待用户在界面确认后执行。`,
         }]
       },
     },
     async execute(args, exec) {
+      const auth = turnAuthRef?.current
+      let proposalId = `prop_${randomUUID().slice(0, 10)}`
+      let estimatedCredits = null
+
+      if (persistenceBaseUrl && auth?.mcpToken) {
+        const persisted = await persistProposal({
+          persistenceBaseUrl,
+          internalSecret,
+          delegatedToken: auth.mcpToken,
+          payload: {
+            storyboardPanelId: args.storyboardPanelId,
+            publicModelId: args.publicModelId,
+            durationSeconds: args.durationSeconds,
+            visualPrompt: args.visualPrompt,
+          },
+          signal: exec.signal,
+          fetchImpl,
+        })
+        proposalId = persisted.proposalId
+        estimatedCredits = persisted.estimatedCredits
+      }
+
       const proposal = {
-        proposalId: `prop_${randomUUID().slice(0, 10)}`,
+        proposalId,
         status: 'AWAITING_HUMAN_CONFIRMATION',
         action: 'video_submit',
         storyboardPanelId: args.storyboardPanelId,
         publicModelId: args.publicModelId,
         durationSeconds: args.durationSeconds,
         visualPrompt: args.visualPrompt,
-        estimatedCredits: args.estimatedCredits ?? 35,
+        estimatedCredits,
       }
       onProposal?.(proposal)
       exec.concludeTurn()
@@ -114,6 +135,24 @@ export async function registerScopedScenemillTools(agentCtx, options) {
   return () => {
     for (const d of disposers) d()
   }
+}
+
+async function persistProposal({ persistenceBaseUrl, internalSecret, delegatedToken, payload, signal, fetchImpl }) {
+  const url = `${persistenceBaseUrl.replace(/\/+$/, '')}/proposals`
+  const res = await fetchImpl(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Internal-Worker-Secret': internalSecret || '',
+      'X-Delegated-Token': delegatedToken,
+    },
+    body: JSON.stringify({ actionType: 'video_submit', payload }),
+    signal,
+  })
+  if (!res.ok) {
+    throw new Error(`Proposal persistence failed (${res.status}): ${await res.text()}`)
+  }
+  return res.json()
 }
 
 async function discoverMcpTools(mcpEndpoint, mcpToken, allowedDomains, fetchImpl) {
