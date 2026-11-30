@@ -33,11 +33,16 @@ public class DshWorkerClient {
     }
 
     public Flux<String> streamTurnNdjson(Map<String, Object> turnPayload) {
-        long timeoutSec = props.turnTimeoutSeconds() > 0 ? props.turnTimeoutSeconds() : 120;
-        return webClient.post()
+        long timeoutSec = props.effectiveTurnTimeoutSeconds();
+        String requestId = org.slf4j.MDC.get("requestId");
+        var reqSpec = webClient.post()
                 .uri("/internal/v1/turns")
                 .contentType(MediaType.APPLICATION_JSON)
-                .accept(MediaType.APPLICATION_NDJSON)
+                .accept(MediaType.APPLICATION_NDJSON);
+        if (requestId != null && !requestId.isBlank()) {
+            reqSpec.header("X-Request-Id", requestId);
+        }
+        return reqSpec
                 .bodyValue(turnPayload)
                 .retrieve()
                 .bodyToFlux(String.class)

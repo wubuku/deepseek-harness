@@ -261,15 +261,15 @@
 
 > 按 `PLANNING.md` §6 采用“规划尾部唯一账本”模式；开始编码前状态为 `READY_FOR_IMPLEMENTATION`。每次完成 Checkpoint 后先更新本节并本地 `git commit`，再推进下一项。
 
-- **当前基线**：仓库 `deepseek-harness`，分支 `research`，目录 `docs/drafts/scenemill-cloud-agent-poc/`，代码基线 `e05c36523e`（架构图 `59d8c82821`）。
+- **当前基线**：仓库 `deepseek-harness`，分支 `research`，目录 `docs/drafts/scenemill-cloud-agent-poc/`，规划基线 `15ed0d8194`。
 - **未触碰边界**：`packages/`、`apps/`、根 `package.json`、`pnpm-workspace.yaml`、`V1__init_agent_session_rls.sql`。
-- **总体状态**：`READY_FOR_IMPLEMENTATION`（规划 3/3 检查完成后即可由实施 agent 一气呵成推进）。
+- **总体状态**：`IMPLEMENTED_PENDING_HOST_VERIFICATION`（全部 4 个 Checkpoint 已在沙盒内一次性编码落地并按节点完成本地 `git commit`；因沙盒禁止监听端口与运行 Docker/Maven，宿主机验证待按 Handoff 提示词执行）。
 
 | Checkpoint | 状态 | 对应提交 | 验证证据 |
 | --- | --- | --- | --- |
-| Checkpoint A（V2 迁移 + 真认证 + EPP + 强类型 DTO） | `pending` | — | 待执行 |
-| Checkpoint B（持久化硬化 + 多副本协作取消 + Worker 自熔断与优雅排空） | `pending` | — | 待执行 |
-| Checkpoint C（真实 LLM 代理 + 计费账本 + 限流 + Tier 2 CAS + SSE 续传） | `pending` | — | 待执行 |
-| Checkpoint D（可观测性 + 精简镜像 + 全链路压测与 E2E） | `pending` | — | 待执行 |
+| Checkpoint A（V2 迁移 + 真认证 + EPP + 强类型 DTO） | `implemented` | `a30c24d75f` | `lefthook` `whitespace` + `vendor manifest guard` 通过；待宿主机 `mvn clean test` |
+| Checkpoint B（持久化硬化 + 多副本协作取消 + Worker 自熔断与优雅排空） | `implemented` | `a447bd6604` | `node --check` 全部 `.mjs` 零语法错误 + `lefthook` 通过；待宿主机 `node --test` 与 `mvn clean test` |
+| Checkpoint C（真实 LLM 代理 + 计费账本 + 限流 + Tier 2 CAS + SSE 续传） | `implemented` | `2e0165c107` | `node --check` `tool-bridge.mjs` 通过 + `lefthook` 通过；待宿主机 `mvn clean test` |
+| Checkpoint D（可观测性 + 精简镜像 + 全链路 E2E 脚本与账本同步） | `implemented` | 本提交 | `bash -n scripts/verify-e2e.sh` 语法通过；待宿主机 Docker Compose 实跑 `verify-e2e.sh` 与 20 并发压测 |
 
-**下一步恢复入口**：从 Checkpoint A 开始，先编写 `V2__production_hardening_proposal_cancel_billing.sql` 与 `AgentConfigEnvironmentPostProcessor` 并运行 `mvn clean test`。
+**下一步恢复入口**：在具备 JDK 21、Maven 3.9、Node 22+ 与 Docker 的宿主机上依次运行 `node --test`、`mvn clean test -Dscenemill.test.postgres-image=postgres:16`、`docker compose up --build -d && bash scripts/verify-e2e.sh`，如有编译或断言偏差直接修到全绿后更新本表并记录实测指标。
