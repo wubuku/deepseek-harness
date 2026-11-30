@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "a3e02469-c014-420f-b740-9e9ee744d630",
+  "status": "current",
+  "command": "deliver",
+  "type": "explainer",
+  "input": "/Users/yangjiefeng/Documents/deepseek-ai/deepseek-harness/.archify/explainer-lightweight-cloud-dsh-20261130-111205/candidate.archify.md",
+  "output": "/Users/yangjiefeng/Documents/deepseek-ai/deepseek-harness/.archify/explainer-lightweight-cloud-dsh-20261130-111205/lightweight-cloud-dsh.html",
+  "specification": {
+    "sha256": "48eafed3c71de205fd775c6666f8ddae511e6a9cf0229730116115bf8485cd85",
+    "bytes": 9563
+  },
+  "artifact": {
+    "sha256": "5062c98b33106d4e251012749480db2288c4eae0eb4945249bc35ae2523dbfdc",
+    "bytes": 1840699
+  },
+  "explainer": {
+    "preparedSha256": "cd9de6d8bcebe9c75a2e3e43c483eedffe040ceb88d1a16d961bf9495a96d3aa",
+    "dependencies": [
+      {
+        "kind": "repository",
+        "id": "worker-index",
+        "path": "docs/drafts/scenemill-cloud-agent-poc/dsh-worker/src/index.mjs",
+        "revision": "a51cde32caa94fad7ff46cec14f896c61b7b59b1",
+        "sha256": "26feaf49c6f204cbf6d13833310c4d8770c9beacecfefa4f16b69e7f9e15db26",
+        "bytes": 4507
+      },
+      {
+        "kind": "repository",
+        "id": "pg-rls",
+        "path": "docs/drafts/scenemill-cloud-agent-poc/java-backend/src/main/resources/db/migration/V1__init_agent_session_rls.sql",
+        "revision": "a51cde32caa94fad7ff46cec14f896c61b7b59b1",
+        "sha256": "dafbde20ff67bd9f1956403a3c0aacbb179da4b1fd7558ae0bfeea633f14236c",
+        "bytes": 3494
+      },
+      {
+        "kind": "repository",
+        "id": "poc-readme",
+        "path": "docs/drafts/scenemill-cloud-agent-poc/README.md",
+        "revision": "a51cde32caa94fad7ff46cec14f896c61b7b59b1",
+        "sha256": "8bf4ac4d765061323cfd16a904b07933fe6b922f747a8ac891267da23cb3d134",
+        "bytes": 8823
+      },
+      {
+        "kind": "repository",
+        "id": "compose-file",
+        "path": "docs/drafts/scenemill-cloud-agent-poc/docker-compose.yml",
+        "revision": "a51cde32caa94fad7ff46cec14f896c61b7b59b1",
+        "sha256": "471cf5b40a1bf990e3b4eee0b58076750521c613ba1846e9dcd99ad3567620cb",
+        "bytes": 2429
+      },
+      {
+        "kind": "diagram-spec",
+        "id": "cloud-dsh-arch",
+        "inline": true,
+        "sha256": "479311a3bc895174cbd40a709368d181f4239968a59ca52c388786f83ee90932",
+        "bytes": 1605
+      },
+      {
+        "kind": "diagram-spec",
+        "id": "deploy-arch",
+        "inline": true,
+        "sha256": "dcb8c47d92595ac7a50f9f85f2062c93eb454001ce9575909126ad186788704a",
+        "bytes": 1132
+      },
+      {
+        "kind": "diagram-spec",
+        "id": "turn-flow",
+        "inline": true,
+        "sha256": "d74f4790814e2da1f3b2981362625eb2ced1ba005a90bb85695208b1d8ed1daf",
+        "bytes": 1503
+      },
+      {
+        "kind": "diagram-spec",
+        "id": "session-erd",
+        "path": "/Users/yangjiefeng/Documents/deepseek-ai/deepseek-harness/.archify/explainer-lightweight-cloud-dsh-20261130-111205/session.erd.json",
+        "relativePath": "session.erd.json",
+        "sha256": "713ca90f82d75ca308cfda14c84acae6f50f8336bc1fef0866320f207a289a23",
+        "bytes": 2413
+      }
+    ]
+  }
+}

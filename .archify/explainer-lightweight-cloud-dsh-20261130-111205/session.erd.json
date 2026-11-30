@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "diagram_type": "erd",
+  "meta": {
+    "title": "外置会话与租约数据模型（PostgreSQL 16）",
+    "locale": "zh-CN",
+    "output": ".archify/explainer-lightweight-cloud-dsh-20261130-111205/session-erd.html",
+    "quality_profile": "showcase"
+  },
+  "layout": {
+    "mode": "grid",
+    "gapY": 38,
+    "gapX": 72
+  },
+  "entities": [
+    {
+      "id": "agent_session",
+      "label": "agent_session",
+      "tag": "会话主表",
+      "row": 0,
+      "col": 0,
+      "width": 250,
+      "attributes": [
+        { "name": "id", "type": "varchar(64)", "key": "pk" },
+        { "name": "tenant_id", "type": "varchar(64)" },
+        { "name": "project_id", "type": "varchar(64)" },
+        { "name": "last_seq", "type": "integer" },
+        { "name": "status", "type": "varchar(32)" }
+      ]
+    },
+    {
+      "id": "agent_session_event",
+      "label": "agent_session_event",
+      "tag": "追加日志",
+      "row": 0,
+      "col": 1,
+      "width": 265,
+      "attributes": [
+        { "name": "session_id", "type": "varchar(64)", "key": ["pk", "fk"], "references": "agent_session.id" },
+        { "name": "seq", "type": "integer", "key": "pk" },
+        { "name": "tenant_id", "type": "varchar(64)" },
+        { "name": "event_type", "type": "varchar(64)" },
+        { "name": "payload_json", "type": "jsonb" }
+      ]
+    },
+    {
+      "id": "agent_session_lease",
+      "label": "agent_session_lease",
+      "tag": "CAS 租约",
+      "row": 0,
+      "col": 2,
+      "width": 286,
+      "attributes": [
+        { "name": "session_id", "type": "varchar(64)", "key": ["pk", "fk"], "references": "agent_session.id" },
+        { "name": "tenant_id", "type": "varchar(64)" },
+        { "name": "owner_worker_id", "type": "varchar(128)" },
+        { "name": "generation", "type": "bigint" },
+        { "name": "lease_expires_at", "type": "timestamptz" }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "event_belongs_to_session",
+      "from": "agent_session_event",
+      "to": "agent_session",
+      "label": "追加事件",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "lease_locks_session",
+      "from": "agent_session_lease",
+      "to": "agent_session",
+      "label": "单写者租约",
+      "fromCardinality": "one",
+      "fromOptional": true,
+      "toCardinality": "one",
+      "identifying": false
+    }
+  ]
+}
