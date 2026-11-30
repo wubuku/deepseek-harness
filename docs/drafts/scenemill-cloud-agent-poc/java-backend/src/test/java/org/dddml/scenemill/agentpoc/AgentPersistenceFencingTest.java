@@ -1,0 +1,71 @@
+package org.dddml.scenemill.agentpoc;
+
+import org.dddml.scenemill.agentpoc.persistence.AgentPersistenceService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Real PostgreSQL 16 + FORCE RLS + generation CAS fencing verification.
+ */
+@SpringBootTest
+@Testcontainers
+class AgentPersistenceFencingTest {
+
+    @Container
+    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine")
+            .withDatabaseName("scenemill_poc_test")
+            .withUsername("postgres")
+            .withPassword("poc_postgres_password");
+
+    @DynamicPropertySource
+    static void registerProps(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", postgres::getJdbcUrl);
+        registry.add("spring.datasource.username", () -> "scenemill_app");
+        registry.add("spring.datasource.password", () -> "poc_app_password");
+        registry.add("spring.flyway.user", postgres::getUsername);
+        registry.add("spring.flyway.password", postgres::getPassword);
+    }
+
+    @Autowired
+    private AgentPersistenceService persistenceService;
+
+    @Test
+    void enforcesCrossTenantRlsAndGenerationFencing() {
+        Map<String, Object> header = Map.of("id", "sess-rls-1", "version", 2, "createdAt", 1700000000000L, "isSeeded", false, "delegationDepth", 0);
+
+        // Tenant A creates session on worker-1 (generation = 1)
+        var created = persistenceService.createSession("tenant-A", "sess-rls-1", "proj-1", "user-1", "script_copilot", header, 0, "worker-1");
+        assertThat(created.generation()).isEqualTo(1L);
+
+        // Tenant B MUST NOT see Tenant A's session (FORCE RLS -> empty)
+        assertThat(persistenceService.statSession("tenant-B", "sess-rls-1")).isEmpty();
+
+        // Worker-1 appends seq 0 at generation 1 -> succeeds
+        var appended = persistenceService.appendEvents("tenant-A", "sess-rls-1", "worker-1", 1L, List.of(
+                Map.of("seq", 0, "type", "turn/start", "data", Map.of("turn", 1))
+        ));
+        assertThat(appended.lastSeq()).isEqualTo(0);
+
+        // Worker-1 releases lease; Worker-2 opens for write -> generation advances to 2
+        persistenceService.releaseLease("tenant-A", "sess-rls-1", "worker-1", 1L);
+        var reopened = persistenceService.openSession("tenant-A", "sess-rls-1", "write", "worker-2");
+        assertThat(reopened.generation()).isEqualTo(2L);
+
+        // Stale Worker-1 attempts append at generation 1 -> MUST be fenced!
+        assertThatThrownBy(() -> persistenceService.appendEvents("tenant-A", "sess-rls-1", "worker-1", 1L, List.of(
+                Map.of("seq", 1, "type", "turn/end", "data", Map.of())
+        ))).isInstanceOf(AgentPersistenceService.FencingGenerationMismatchException.class);
+    }
+}
