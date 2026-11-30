@@ -1,11 +1,13 @@
 /**
  * Stage the Worker runtime closure into a self-contained directory.
  *
- * The Worker imports a subset of the DSH workspace plus two third-party
- * packages. Hand-maintaining that list in the Dockerfile drifts as soon as a
- * package gains a dependency: the image then starts with `ERR_MODULE_NOT_FOUND`
- * while every host test still passes. This script derives the closure from the
- * Worker's own imports instead.
+ * The Worker imports a subset of the DSH workspace plus third-party packages.
+ * Hand-maintaining that list in the Dockerfile drifts as soon as a package
+ * gains a dependency: the image then starts with `ERR_MODULE_NOT_FOUND` while
+ * every host test still passes. This script derives the closure from the
+ * Worker's own imports instead, and stages third-party transitive dependencies
+ * recursively so a missing runtime dependency fails the build instead of the
+ * first request.
  *
  * Workspace packages are copied without their `node_modules`, whose entries are
  * pnpm symlinks relative to the host store and therefore unusable in an image.
@@ -36,13 +38,17 @@ function workerEntryPoints() {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name)
       if (entry.isDirectory()) {
+        if (entry.name === 'test') continue
         walk(full)
         continue
       }
       if (!entry.name.endsWith('.mjs')) continue
       const source = fs.readFileSync(full, 'utf8')
-      for (const match of source.matchAll(/from\s+'(@deepseek-ai\/[^']+)'/g)) {
-        const parts = match[1].split('/')
+      for (const match of source.matchAll(
+        /from\s+['"](@deepseek-ai\/[^'"]+)['"]|import\(\s*['"](@deepseek-ai\/[^'"]+)['"]\s*\)/g,
+      )) {
+        const specifier = match[1] ?? match[2]
+        const parts = specifier.split('/')
         names.add(`${parts[0]}/${parts[1]}`)
       }
     }
@@ -106,16 +112,17 @@ if (missing.length > 0) {
   throw new Error(`workspace packages not found: ${missing.join(', ')}`)
 }
 
-const copyDir = (from, to, { skipNodeModules }) => {
+const copyDir = (from, to, { skipNodeModules = false, skipDirNames = [] } = {}) => {
   fs.mkdirSync(to, { recursive: true })
   for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
     if (skipNodeModules && entry.name === 'node_modules') continue
+    if (skipDirNames.includes(entry.name)) continue
     const source = path.join(from, entry.name)
     const target = path.join(to, entry.name)
     if (entry.isSymbolicLink()) {
       fs.symlinkSync(fs.readlinkSync(source), target)
     } else if (entry.isDirectory()) {
-      copyDir(source, target, { skipNodeModules })
+      copyDir(source, target, { skipNodeModules, skipDirNames })
     } else {
       fs.copyFileSync(source, target)
     }
@@ -143,10 +150,52 @@ for (const name of workspace) {
   )
 }
 
-const resolvedExternal = []
-for (const name of [...external].sort()) {
+const stagedExternals = new Set()
+
+/**
+ * Resolve one external package to a real directory, preferring the store path
+ * reachable from the declaring workspace package because the repository root
+ * does not link every transitive third-party package.
+ *
+ * @param {string} name manifest name to resolve
+ * @param {string | undefined} declaredBy workspace dir that depends on it
+ * @returns {string} realpath of the package directory
+ */
+function resolveExternalSource(name, declaredBy) {
+  const candidates = []
+  if (declaredBy) candidates.push(path.join(declaredBy, 'node_modules', name))
+  candidates.push(path.join(repoRoot, 'node_modules', name))
+  for (const dir of byName.values()) candidates.push(path.join(dir, 'node_modules', name))
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return fs.realpathSync(candidate)
+  }
+  throw new Error(`cannot resolve external package "${name}" inside ${repoRoot}`)
+}
+
+/**
+ * Copy one external package and, recursively, the runtime dependencies it
+ * declares. Skipping them would ship an image that fails at first import.
+ *
+ * @param {string} name manifest name to stage
+ * @param {string | undefined} declaredBy workspace dir that depends on it
+ */
+function stageExternal(name, declaredBy) {
+  if (stagedExternals.has(name)) return
+  stagedExternals.add(name)
+
   // The repository root does not link every transitive third-party package;
   // resolve from a workspace package that depends on it, which always does.
+  const source = resolveExternalSource(name, declaredBy)
+  copyDir(source, path.join(destDir, 'node_modules', name), { skipNodeModules: true })
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'))
+  for (const dependency of Object.keys(manifest.dependencies ?? {}).sort()) {
+    stageExternal(dependency, source)
+  }
+}
+
+for (const name of [...external].sort()) {
   const declaredBy = [...workspace]
     .map((workspaceName) => byName.get(workspaceName))
     .find((dir) => {
@@ -155,24 +204,20 @@ for (const name of [...external].sort()) {
     })
   if (declaredBy === undefined) throw new Error(`no workspace package declares ${name}`)
 
-  const candidate = path.join(declaredBy, 'node_modules', name)
-  const source = fs.existsSync(candidate)
-    ? fs.realpathSync(candidate)
-    : fs.realpathSync(path.join(repoRoot, 'node_modules', name))
-  copyDir(source, path.join(destDir, 'node_modules', name), { skipNodeModules: true })
-  resolvedExternal.push(name)
+  stageExternal(name, declaredBy)
 }
 
 fs.writeFileSync(
   path.join(destDir, 'runtime-closure.json'),
-  `${JSON.stringify({ workspace: [...workspace].sort(), external: resolvedExternal }, null, 2)}\n`,
+  `${JSON.stringify({ workspace: [...workspace].sort(), external: [...stagedExternals].sort() }, null, 2)}\n`,
 )
 
 // The Worker entrypoint lives beside the staged closure so it resolves the same
-// `node_modules` as the copied packages.
-copyDir(workerSrc, path.join(destDir, 'poc-worker', 'src'), { skipNodeModules: true })
+// `node_modules` as the copied packages. Test sources stay out of the runtime
+// image; the closure derivation above skips them too.
+copyDir(workerSrc, path.join(destDir, 'poc-worker', 'src'), { skipNodeModules: true, skipDirNames: ['test'] })
 fs.copyFileSync(path.join(workerRoot, 'package.json'), path.join(destDir, 'poc-worker', 'package.json'))
 
 console.log(
-  `[stage-runtime] ${workspace.size} workspace packages, ${resolvedExternal.length} external: ${resolvedExternal.join(', ')}`,
+  `[stage-runtime] ${workspace.size} workspace packages, ${stagedExternals.size} external: ${[...stagedExternals].sort().join(', ')}`,
 )
