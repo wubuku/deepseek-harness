@@ -1,0 +1,70 @@
+services:
+  scenemill-poc-db:
+    image: postgres:16-alpine
+    container_name: scenemill-poc-db
+    environment:
+      POSTGRES_DB: scenemill_poc
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: poc_postgres_password
+    ports:
+      - "127.0.0.1:15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d scenemill_poc"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - scenemill-poc-net
+
+  scenemill-java-backend:
+    build:
+      context: ./java-backend
+      dockerfile: Dockerfile
+    container_name: scenemill-java-backend
+    depends_on:
+      scenemill-poc-db:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://scenemill-poc-db:5432/scenemill_poc
+      SPRING_DATASOURCE_USERNAME: scenemill_app
+      SPRING_DATASOURCE_PASSWORD: poc_app_password
+      SPRING_FLYWAY_USER: postgres
+      SPRING_FLYWAY_PASSWORD: poc_postgres_password
+      AGENT_POC_WORKER_BASE_URL: http://scenemill-dsh-worker:3100
+      AGENT_POC_INTERNAL_SECRET: poc-internal-shared-secret-change-in-prod
+      AGENT_POC_JWT_SECRET: cG9jLXNjZW5lbWlsbC1kZWxlZ2F0ZWQtdG9rZW4tc2VjcmV0LTMyYnl0ZXM=
+      AGENT_POC_PUBLIC_MCP_URL: http://scenemill-java-backend:18080/mcp
+      AGENT_POC_LLM_PROXY_URL: http://scenemill-java-backend:18080/internal/agent/llm
+    ports:
+      - "127.0.0.1:18080:18080"
+    networks:
+      - scenemill-poc-net
+
+  scenemill-dsh-worker:
+    build:
+      context: ../../..
+      dockerfile: docs/drafts/scenemill-cloud-agent-poc/dsh-worker/Dockerfile
+    container_name: scenemill-dsh-worker
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    mem_limit: 512m
+    cpus: "1.0"
+    depends_on:
+      - scenemill-java-backend
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: "--max-old-space-size=384"
+      WORKER_PORT: "3100"
+      WORKER_ID: "dsh-worker-1"
+      WORKER_INTERNAL_SECRET: poc-internal-shared-secret-change-in-prod
+      PERSISTENCE_BASE_URL: http://scenemill-java-backend:18080/internal/v1/persistence
+      DEFAULT_LLM_PROVIDER: scenemill-demo
+      DEFAULT_LLM_MODEL: scenemill-scripted-v1
+      IDLE_EVICT_MS: "60000"
+    networks:
+      - scenemill-poc-net
+
+networks:
+  scenemill-poc-net:
+    driver: bridge

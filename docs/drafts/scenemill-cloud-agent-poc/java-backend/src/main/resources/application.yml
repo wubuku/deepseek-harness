@@ -1,0 +1,40 @@
+server:
+  port: 18080
+
+spring:
+  application:
+    name: scenemill-agent-poc
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:15432/scenemill_poc}
+    username: ${SPRING_DATASOURCE_USERNAME:scenemill_app}
+    password: ${SPRING_DATASOURCE_PASSWORD:poc_app_password}
+    hikari:
+      auto-commit: false
+      connection-init-sql: "RESET app.current_tenant_id"
+      maximum-pool-size: 10
+      connection-timeout: 10000
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  flyway:
+    enabled: true
+    user: ${SPRING_FLYWAY_USER:postgres}
+    password: ${SPRING_FLYWAY_PASSWORD:poc_postgres_password}
+    locations: classpath:db/migration
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+agent-poc:
+  worker-base-url: ${AGENT_POC_WORKER_BASE_URL:http://localhost:3100}
+  internal-secret: ${AGENT_POC_INTERNAL_SECRET:poc-internal-shared-secret-change-in-prod}
+  jwt-secret-base64: ${AGENT_POC_JWT_SECRET:cG9jLXNjZW5lbWlsbC1kZWxlZ2F0ZWQtdG9rZW4tc2VjcmV0LTMyYnl0ZXM=}
+  public-mcp-url: ${AGENT_POC_PUBLIC_MCP_URL:http://localhost:18080/mcp}
+  llm-proxy-url: ${AGENT_POC_LLM_PROXY_URL:http://localhost:18080/internal/agent/llm}
+  delegated-token-ttl-seconds: 300
+  lease-ttl-seconds: 30
+  turn-timeout-seconds: 120

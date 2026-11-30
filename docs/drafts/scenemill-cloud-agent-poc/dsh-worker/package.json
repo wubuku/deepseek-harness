@@ -1,0 +1,19 @@
+{
+  "name": "@scenemill/dsh-cloud-agent-worker-poc",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Stripped headless DeepSeek Harness (zero dsh-base) worker PoC for SceneMill Java Spring Boot backend",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test src/test/worker-smoke.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": []
+    }
+  }
+}
