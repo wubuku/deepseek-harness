@@ -61,12 +61,25 @@ export class SceneMillHttpWorker {
 
   async drainAndClose() {
     this.#draining = true
+    const failures = []
     for (const [sessionId] of [...this.#handles]) {
-      await this.#evictSession(sessionId)
+      try {
+        await this.#evictSession(sessionId)
+      } catch (err) {
+        // A handle whose lease was already lost still must not block shutdown:
+        // one failed release would otherwise leave the HTTP server listening and
+        // keep the process alive after the control plane stopped routing to it.
+        failures.push(err)
+      }
     }
     await this.persistence?.flush?.().catch(() => {})
     if (this.#server) {
       await new Promise((resolve) => this.#server.close(() => resolve()))
+    }
+    // Shutdown reports release failures but never propagates them: throwing here
+    // would skip the caller's context disposal and keep the process alive.
+    for (const failure of failures) {
+      this.ctx.logger?.warn(`scenemill-worker: session release failed during shutdown: ${String(failure)}`)
     }
   }
 

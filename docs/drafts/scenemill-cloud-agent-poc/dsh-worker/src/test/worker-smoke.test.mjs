@@ -7,6 +7,7 @@ function createInMemoryJavaGateway(options = {}) {
   const sessions = new Map()
   const mcpAuthTokensSeen = []
   let renewCalls = 0
+  let releaseFailureStatus = undefined
 
   const mockFetch = async (url, init = {}) => {
     const u = new URL(url)
@@ -148,6 +149,9 @@ function createInMemoryJavaGateway(options = {}) {
         return jsonResponse(200, { ok: true })
       }
       if (sub === '/release' && init.method === 'POST') {
+        if (releaseFailureStatus !== undefined) {
+          return jsonResponse(releaseFailureStatus, { error: 'release rejected' })
+        }
         if (rec && body.generation === rec.generation) {
           rec.leaseExpiresAt = 0
         }
@@ -163,6 +167,7 @@ function createInMemoryJavaGateway(options = {}) {
     mockFetch,
     mcpAuthTokensSeen,
     getRenewCalls: () => renewCalls,
+    failNextRelease: (status) => { releaseFailureStatus = status },
   }
 }
 
@@ -336,6 +341,49 @@ test('lease renewal heartbeat keeps long-running Turn alive past lease TTL', asy
     await worker.drainAndClose()
     await ctx.fiber.dispose()
   }
+})
+
+test('drainAndClose completes when a handle already lost its lease', async () => {
+  const gateway = createInMemoryJavaGateway()
+  const auth = 'local-test-auth'
+  const { ctx, worker, address } = await startSceneMillWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    persistenceBaseUrl: 'http://mock-java.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+  })
+
+  const baseUrl = `http://localhost:${address.port}`
+  const res = await fetch(`${baseUrl}/internal/v1/turns`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+    body: JSON.stringify({
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      projectId: 'proj-1',
+      sessionId: 'sess-drain-1',
+      prompt: { text: '普通指令' },
+      delegatedAuth: { mcpEndpoint: 'http://mock-java.local/mcp', mcpToken: 'tok', allowedDomains: ['character'] },
+    }),
+  })
+  assert.equal(res.status, 200)
+  await readNdjson(res)
+
+  // Make the control plane reject this Worker's release, as it would once the
+  // lease had been taken over or the gateway had already fenced this generation.
+  gateway.failNextRelease(500)
+
+  // Shutdown must still finish and stop accepting requests instead of hanging on
+  // the failed release, which would keep the process alive after scale-in.
+  let hangTimer
+  const closed = await Promise.race([
+    worker.drainAndClose().then(() => 'closed'),
+    new Promise((resolve) => { hangTimer = setTimeout(() => resolve('hung'), 2000) }),
+  ]).finally(() => clearTimeout(hangTimer))
+  assert.equal(closed, 'closed', 'drainAndClose must not hang on a lost lease')
+  await ctx.fiber.dispose()
 })
 
 test('maxWallClockMs aborts slow Turn cleanly and flushes durable events', async () => {

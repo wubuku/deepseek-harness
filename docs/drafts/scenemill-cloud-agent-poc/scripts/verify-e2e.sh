@@ -94,7 +94,26 @@ curl -sf -N -X POST "${JAVA_BASE}/api/agent/sessions/${SESSION_ID}/turns" \
   -d '{"projectId":"proj-demo-001","preset":"script_copilot","provider":"scenemill-proxy","model":"deepseek-chat","text":"测试内网代理"}' \
   | tee "${TURN3_OUT}"
 echo ""
-grep -q '已通过 SceneMill 内网 LLM 代理响应' "${TURN3_OUT}" || { echo "FAIL: Turn 3 proxy response missing"; exit 1; }
+
+# Provider chunks split the assistant text at arbitrary boundaries, so the
+# assertion is on the reassembled text, not on any single SSE frame.
+TURN3_TEXT=$(node -e '
+const fs = require("node:fs")
+const deltas = []
+for (const line of fs.readFileSync(process.argv[1], "utf8").split("\n")) {
+  const match = /^data:(.*)$/.exec(line)
+  if (!match) continue
+  let frame
+  try { frame = JSON.parse(match[1]) } catch { continue }
+  if (frame.type === "text_delta" && typeof frame.delta === "string") deltas.push(frame.delta)
+}
+process.stdout.write(deltas.join(""))
+' "${TURN3_OUT}")
+case "${TURN3_TEXT}" in
+  *"已通过 SceneMill 内网 LLM 代理响应"*) ;;
+  *) echo "FAIL: Turn 3 proxy response missing (got: ${TURN3_TEXT})"; exit 1 ;;
+esac
+grep -q '"type":"turn_ended"' "${TURN3_OUT}" || { echo "FAIL: Turn 3 missing turn_ended frame"; exit 1; }
 echo "Turn 3 LLM proxy hard assertion passed"
 
 echo "==> 6. Verify Tenant A replay (200) and cross-tenant RLS isolation (Tenant B -> 404)"

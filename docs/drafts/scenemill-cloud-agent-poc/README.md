@@ -85,7 +85,7 @@ docker compose down -v
 | Worker RSS（`docker stats`） | 空闲 23–26 MiB；活跃 Turn 峰值 73–78 MiB；`IDLE_EVICT_MS` 到期后回落至 25.6 MiB 且 `activeHandles: 0` |
 | 冷重启与硬杀恢复 | `docker restart` / `docker kill -9` 后从 PG 重放历史并补写 `turn/end { interrupted }`，前端收到类型化 `turn_error { code: WORKER_UNAVAILABLE }` |
 
-## 第二轮代码审查加固记录（2026-11-30，待宿主机复跑验证）
+## 第二轮代码审查加固记录（2026-11-30，2026-12-01 宿主机复跑验证）
 
 1. **租约心跳续租**：新增 `AgentPersistenceService.renewLease()`、`POST /internal/v1/persistence/sessions/{id}/renew`，以及 `HttpSessionHandle` 后台 `.unref()` 续租心跳（默认 10s），防止超过 30s 的长 Turn 被误抢占。
 2. **墙钟超时（`maxWallClockMs`）**：`http-worker.mjs` 为每个 Turn 装配 `maxWallClockMs` 定时器，超时触发 `agent.cancel()` + `session/flush` 并返回 `reason: "wall_clock_timeout"`。
@@ -93,4 +93,23 @@ docker compose down -v
 4. **严格 fail-closed 租户隔离**：移除 `session-http.mjs` 的 `default-tenant` 静默回退与无作用域 `list()`；`http-worker.mjs` 拒绝跨租户复用缓存句柄（403 `TENANT_MISMATCH`）；`AgentSessionController` 校验既有会话 `projectId` 归属。
 5. **并发 Turn 互斥与热句柄令牌刷新**：同一 Session 并发 Turn 返回 409 `SESSION_BUSY`；`tool-bridge.mjs` 改为每 Turn 动态读取 `turnAuthRef.current` 并在 `finally` 清空，避免热句柄复用 Turn 1 的过期令牌。
 6. **补齐内网 LLM 代理与多副本取消状态**：新增 `InternalLlmProxyController`（`/internal/agent/llm/v1/chat/completions`，含 401/200 SSE/502）；`cancelTurn` 查询 `findActiveLease` 区分 `ALREADY_IDLE` 与多副本 `409 OWNED_BY_OTHER_WORKER`。
-7. **补齐回归测试与 E2E 硬断言**：`worker-smoke.test.mjs` 扩展至 5 个测试套；Java 新增 `InternalLlmProxyControllerTest` 与续租断言；`verify-e2e.sh` 校验工具调用、唯一提案帧、`lastDurableSeq` 递增与 LLM 代理连通性。
+7. **补齐回归测试与 E2E 硬断言**：`worker-smoke.test.mjs` 扩展至 6 个测试套；Java 新增 `InternalLlmProxyControllerTest` 与续租断言；`verify-e2e.sh` 校验工具调用、唯一提案帧、`lastDurableSeq` 递增与 LLM 代理连通性。
+
+### 第二轮复跑验证（2026-12-01）
+
+宿主机完整复跑后修正了两处，均已在隔离目录内修复并回归：
+
+- **E2E 的 Turn 3 断言写错**：provider 会把助手文本切成多个 `text_delta` 帧，整句跨帧，`grep` 匹配不到完整句子。改为先拼接所有 `text_delta` 再断言完整文本，并补断言 `turn_ended` 存在。
+- **租约丢失时关停挂死**：`drainAndClose()` 逐个 `await #evictSession()`，只要一个句柄释放失败（租约已被接管 / 网关拒绝），异常就会中断循环，HTTP 服务器永不关闭，进程在缩容后继续存活。现改为逐个隔离失败、记录告警，并始终关闭服务器；新增用例 `drainAndClose completes when a handle already lost its lease`。
+
+该缺陷由"回退变红"抽检暴露：注释掉续租心跳后，测试确实变红，但进程额外挂起 40–60 秒才被杀掉，说明错误路径没有被真正覆盖。
+
+| 复跑项 | 结果 |
+| --- | --- |
+| Worker 离线回归 | 6/6 通过（新增关停用例） |
+| `mvn test` | 6/6 通过（Fencing 1 + DelegatedToken 2 + LLM 代理 3） |
+| `verify-e2e.sh` | 退出码 0，`E2E smoke passed!`；Turn 1 `lastDurableSeq=15`、Turn 2 = 28（唯一提案帧）、Turn 3 代理文本断言通过、Tenant B 404 |
+| Worker RSS | 空闲 27.8–33.8 MiB / 512 MiB（5.4–6.6%） |
+| 优雅关停 | `docker restart` 全程 2.4 s，日志出现 `received SIGTERM, draining active sessions...` 后立即重新监听，无挂起 |
+| 冷恢复 | 重启后同一 Session 从 seq 43 续跑至 56，历史由 PG 重放 |
+| Worker 镜像 | 399 MB |
