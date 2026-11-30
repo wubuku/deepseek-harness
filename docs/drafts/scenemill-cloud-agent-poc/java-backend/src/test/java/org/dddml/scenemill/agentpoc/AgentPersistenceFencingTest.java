@@ -87,5 +87,24 @@ class AgentPersistenceFencingTest {
         assertThatThrownBy(() -> persistenceService.appendEvents("tenant-A", "sess-rls-1", "worker-1", 1L, List.of(
                 Map.of("seq", 1, "type", "turn/end", "data", Map.of())
         ))).isInstanceOf(AgentPersistenceService.FencingGenerationMismatchException.class);
+
+        // Multi-replica cooperative cancel flag is returned on next renewLease heartbeat
+        var cancelMarked = persistenceService.requestCancel("tenant-A", "sess-rls-1");
+        assertThat(cancelMarked).isPresent();
+        var renewAfterCancel = persistenceService.renewLease("tenant-A", "sess-rls-1", "worker-2", 2L);
+        assertThat(renewAfterCancel.cancelRequested()).isTrue();
+
+        // Signed URL query parameters are redacted before persisting to agent_session_event
+        persistenceService.appendEvents("tenant-A", "sess-rls-1", "worker-2", 2L, List.of(
+                Map.of("seq", 1, "type", "tool/result", "data", Map.of(
+                        "url", "https://media.example.invalid/clip.mp4?X-Amz-Signature=dummy-amz&x-tos-signature=dummy-tos"
+                ))
+        ));
+        var stored = persistenceService.readEvents("tenant-A", "sess-rls-1", 1, 10);
+        assertThat(stored).hasSize(1);
+        String storedText = stored.getFirst().toString();
+        assertThat(storedText).doesNotContain("dummy-amz");
+        assertThat(storedText).doesNotContain("dummy-tos");
+        assertThat(storedText).contains("[REDACTED]");
     }
 }

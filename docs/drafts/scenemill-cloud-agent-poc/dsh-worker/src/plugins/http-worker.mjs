@@ -1,17 +1,19 @@
 /**
  * Thin Internal HTTP + NDJSON Cordis Worker Plugin (`@scenemill/dsh-http-worker`).
  *
- * Replaces stdio `dsh-sdk-jsonrpc-server` for multi-user Java Spring Boot integration:
- * - POST /internal/v1/turns                  -> create or resume session, stream NDJSON frames
+ * Production-hardened endpoints:
+ * - POST /internal/v1/turns                  -> create or resume session, stream NDJSON frames with seq
  * - POST /internal/v1/sessions/:id/cancel    -> cooperative `agent.cancel()` + flush
- * - GET  /internal/v1/health                 -> activeTurns, activeHandles, rssBytes, idleSinceMs
+ * - GET  /internal/v1/health                 -> 200 UP / 503 DRAINING + activeTurns, activeHandles, rssBytes
+ * - GET  /internal/v1/metrics                -> Prometheus exposition metrics
  *
  * Hardening:
- * - Single active Turn per session (concurrent Turn returns 409 SESSION_BUSY)
+ * - 1 MiB request body hard limit (413 PAYLOAD_TOO_LARGE)
+ * - Single active Turn per session (409 SESSION_BUSY)
  * - Fail-closed tenant match on live handle reuse (403 TENANT_MISMATCH)
- * - Per-Turn `maxWallClockMs` cooperative timeout + durable flush
- * - Dynamic per-Turn `turnAuth` & `turnBudget` holders (no stale Turn-1 MCP token)
- * - Idle handle eviction after `idleEvictMs` (releases V8 heap & PG write lease)
+ * - Preset switch preserves projectId & userId when rebinding turn scope
+ * - Heartbeat lease-loss & remote-cancel self-abort coordinated via `#handleTurn` (zero race)
+ * - Graceful `drainAndClose()`: 503 DRAINING -> cancel & await in-flight turns (bounded) -> isolated release -> close
  */
 
 import http from 'node:http'
@@ -23,9 +25,20 @@ import { registerScopedScenemillTools } from './tool-bridge.mjs'
 
 export const name = 'scenemill-http-worker'
 
+const DEFAULT_MAX_BODY_BYTES = 1_048_576 // 1 MiB
+const DEFAULT_GRACEFUL_SHUTDOWN_MS = 25_000
+
+class PayloadTooLargeError extends Error {
+  constructor(limitBytes) {
+    super(`Request body exceeds limit (${limitBytes} bytes)`)
+    this.code = 'PAYLOAD_TOO_LARGE'
+  }
+}
+
 export class SceneMillHttpWorker {
-  #handles = new Map() // sessionId -> { handle, tenantId, domainKey, lastActiveAt, evictTimer, turnActive, turnSink, turnAuth, turnBudget }
-  #inFlightTurns = new Set() // sessionId currently starting or running a Turn
+  #handles = new Map() // sessionId -> { handle, tenantId, projectId, userId, domainKey, provider, model, lastActiveAt, evictTimer, turnActive, abortReason, turnSink, turnAuth, turnBudget }
+  #inFlightTurns = new Set()
+  #inFlightPromises = new Map() // sessionId -> Promise<void>
   #activeTurns = 0
   #idleSinceMs = Date.now()
   #draining = false
@@ -37,19 +50,26 @@ export class SceneMillHttpWorker {
     this.host = config.host ?? '0.0.0.0'
     this.internalSecret = config.internalSecret
     this.idleEvictMs = config.idleEvictMs ?? 60_000
+    this.gracefulShutdownMs = config.gracefulShutdownMs ?? DEFAULT_GRACEFUL_SHUTDOWN_MS
+    this.maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
     this.defaultProvider = config.defaultProvider ?? 'scenemill-demo'
     this.defaultModel = config.defaultModel ?? 'scenemill-scripted-v1'
     this.persistence = config.persistence
     this.turnCredentials = config.turnCredentials
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
+
+    this.persistence?.setOwnershipAbortHandler?.((sessionId, reason) => {
+      this.#handleOwnershipAbort(sessionId, reason)
+    })
   }
 
   async start() {
     this.#server = http.createServer((req, res) => {
       this.#handleHttp(req, res).catch((err) => {
         if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: err?.message ?? String(err) }))
+          const status = err instanceof PayloadTooLargeError ? 413 : 500
+          res.writeHead(status, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ code: err?.code ?? 'INTERNAL_ERROR', error: err?.message ?? String(err) }))
         } else {
           res.end()
         }
@@ -61,14 +81,34 @@ export class SceneMillHttpWorker {
 
   async drainAndClose() {
     this.#draining = true
+
+    // Cooperatively cancel any active in-flight turns and wait up to gracefulShutdownMs
+    // so `#handleTurn` flushes durable events cleanly before handles are evicted.
+    for (const sessionId of [...this.#inFlightTurns]) {
+      const entry = this.#handles.get(sessionId)
+      if (entry) {
+        entry.abortReason = entry.abortReason || 'worker_draining'
+        entry.handle.agent.cancel({ kind: 'system', reason: 'Worker is draining (SIGTERM)' })
+      }
+    }
+
+    const pendingTurns = [...this.#inFlightPromises.values()]
+    if (pendingTurns.length > 0 && this.gracefulShutdownMs > 0) {
+      let drainTimer
+      await Promise.race([
+        Promise.allSettled(pendingTurns),
+        new Promise((resolve) => {
+          drainTimer = setTimeout(resolve, this.gracefulShutdownMs)
+          drainTimer.unref?.()
+        }),
+      ]).finally(() => clearTimeout(drainTimer))
+    }
+
     const failures = []
     for (const [sessionId] of [...this.#handles]) {
       try {
         await this.#evictSession(sessionId)
       } catch (err) {
-        // A handle whose lease was already lost still must not block shutdown:
-        // one failed release would otherwise leave the HTTP server listening and
-        // keep the process alive after the control plane stopped routing to it.
         failures.push(err)
       }
     }
@@ -76,18 +116,35 @@ export class SceneMillHttpWorker {
     if (this.#server) {
       await new Promise((resolve) => this.#server.close(() => resolve()))
     }
-    // Shutdown reports release failures but never propagates them: throwing here
-    // would skip the caller's context disposal and keep the process alive.
     for (const failure of failures) {
       this.ctx.logger?.warn(`scenemill-worker: session release failed during shutdown: ${String(failure)}`)
     }
   }
 
+  #handleOwnershipAbort(sessionId, reason) {
+    const entry = this.#handles.get(sessionId)
+    if (!entry) return
+    if (this.#inFlightTurns.has(sessionId)) {
+      entry.abortReason = reason
+      entry.handle.agent.cancel({
+        kind: 'system',
+        reason: reason === 'cancelled_remotely'
+          ? 'Cancelled cooperatively via control-plane lease flag'
+          : 'Write lease lost or renewal failed',
+      })
+    } else {
+      this.#evictSession(sessionId).catch(() => {})
+    }
+  }
+
   async #handleHttp(req, res) {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
+    const requestId = req.headers['x-request-id'] || `req_${randomUUID().slice(0, 8)}`
+    res.setHeader('X-Request-Id', requestId)
 
     if (req.method === 'GET' && url.pathname === '/internal/v1/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
+      const status = this.#draining ? 503 : 200
+      res.writeHead(status, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({
         status: this.#draining ? 'DRAINING' : 'UP',
         activeTurns: this.#activeTurns,
@@ -95,6 +152,32 @@ export class SceneMillHttpWorker {
         rssBytes: process.memoryUsage().rss,
         idleSinceMs: this.#activeTurns === 0 ? this.#idleSinceMs : null,
       }))
+      return
+    }
+
+    if (req.method === 'GET' && url.pathname === '/internal/v1/metrics') {
+      const rss = process.memoryUsage().rss
+      const heapUsed = process.memoryUsage().heapUsed
+      const body = [
+        '# HELP scenemill_worker_active_turns Current in-flight turns',
+        '# TYPE scenemill_worker_active_turns gauge',
+        `scenemill_worker_active_turns ${this.#activeTurns}`,
+        '# HELP scenemill_worker_active_handles Current live AgentHandles in memory',
+        '# TYPE scenemill_worker_active_handles gauge',
+        `scenemill_worker_active_handles ${this.#handles.size}`,
+        '# HELP scenemill_worker_rss_bytes Process resident set size in bytes',
+        '# TYPE scenemill_worker_rss_bytes gauge',
+        `scenemill_worker_rss_bytes ${rss}`,
+        '# HELP scenemill_worker_heap_used_bytes V8 heap used in bytes',
+        '# TYPE scenemill_worker_heap_used_bytes gauge',
+        `scenemill_worker_heap_used_bytes ${heapUsed}`,
+        '# HELP scenemill_worker_draining Whether the worker is draining (1) or accepting (0)',
+        '# TYPE scenemill_worker_draining gauge',
+        `scenemill_worker_draining ${this.#draining ? 1 : 0}`,
+        '',
+      ].join('\n')
+      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' })
+      res.end(body)
       return
     }
 
@@ -107,10 +190,11 @@ export class SceneMillHttpWorker {
     if (req.method === 'POST' && url.pathname === '/internal/v1/turns') {
       if (this.#draining) {
         res.writeHead(503, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: 'worker is draining' }))
+        res.end(JSON.stringify({ code: 'WORKER_DRAINING', error: 'worker is draining' }))
         return
       }
-      const payload = await readJsonBody(req)
+      const payload = await readJsonBody(req, this.maxBodyBytes)
+      payload.requestId = payload.requestId || requestId
       await this.#handleTurn(payload, res)
       return
     }
@@ -146,7 +230,6 @@ export class SceneMillHttpWorker {
     const rawSessionId = payload.sessionId || `sess_${randomUUID().slice(0, 12)}`
     const sessionId = SessionId(rawSessionId)
 
-    // Fail-closed: reject concurrent Turns on the same session rather than racing handles/sinks
     if (this.#inFlightTurns.has(sessionId)) {
       res.writeHead(409, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({
@@ -158,7 +241,6 @@ export class SceneMillHttpWorker {
       return
     }
 
-    // Fail-closed: never reuse a live handle across different tenants
     const cached = this.#handles.get(sessionId)
     if (cached && cached.tenantId !== payload.tenantId) {
       res.writeHead(403, { 'Content-Type': 'application/json' })
@@ -187,142 +269,173 @@ export class SceneMillHttpWorker {
 
     this.#inFlightTurns.add(sessionId)
     this.#activeTurns += 1
-    const proposals = []
-    let entry
-    let wallClockTimer
-    let wallClockTimedOut = false
 
-    try {
-      this.persistence?.bindTurnScope?.(sessionId, {
-        tenantId: payload.tenantId,
-        projectId: payload.projectId,
-        ownerUserId: payload.userId,
-        preset: payload.preset,
-        ownerGeneration: payload.ownerGeneration,
-      })
-      if (payload.delegatedAuth?.llmProxyUrl) {
-        this.turnCredentials?.set(sessionId, {
-          llmProxyUrl: payload.delegatedAuth.llmProxyUrl,
-          llmToken: payload.delegatedAuth.llmToken,
-        })
-      }
-
-      entry = await this.#ensureHandle(sessionId, {
-        tenantId: payload.tenantId,
-        provider,
-        model,
-        preset: payload.preset,
-        budget: payload.budget,
-        delegatedAuth: payload.delegatedAuth,
-      })
-
-      // Bind per-Turn mutable holders so live handles use fresh token, budget, and response sink
-      entry.turnAuth.current = payload.delegatedAuth
-      entry.turnBudget.current = payload.budget
-      entry.turnSink.current = (proposal) => {
-        proposals.push(proposal)
-        writeFrame({ type: 'approval_required', proposal })
-      }
-
-      clearTimeout(entry.evictTimer)
-      entry.turnActive = true
-      const agent = entry.handle.agent
-
-      const maxWallClockMs = Number(payload.budget?.maxWallClockMs)
-      if (Number.isFinite(maxWallClockMs) && maxWallClockMs > 0) {
-        wallClockTimer = setTimeout(() => {
-          wallClockTimedOut = true
-          agent.cancel({
-            kind: 'user',
-            reason: `Turn wall-clock budget exceeded (${maxWallClockMs}ms)`,
-          })
-        }, maxWallClockMs)
-        wallClockTimer.unref?.()
-      }
-
-      let turnEndReason = 'completed'
-      const offStream = this.ctx.on('agent/assistant-stream', ({ agent: src, frame }) => {
-        if (src.id !== sessionId) return
-        if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
-          writeFrame({ type: 'text_delta', delta: frame.chunk.text })
-        }
-      })
-      const offSessionEvent = this.ctx.on('session/event', (session, event) => {
-        if (session.id !== sessionId) return
-        if (event.type === 'turn/start') {
-          writeFrame({ type: 'turn_started', sessionId, seq: event.seq })
-        } else if (event.type === 'tool/call') {
-          writeFrame({ type: 'tool_call', callId: event.data.callId, name: event.data.name, args: event.data.arguments })
-        } else if (event.type === 'tool/result') {
-          writeFrame({ type: 'tool_result', callId: event.data.callId, isError: event.data.isError })
-        } else if (event.type === 'turn/end') {
-          turnEndReason = event.data?.reason?.kind ?? 'completed'
-        }
-      })
+    const turnExecution = (async () => {
+      const proposals = []
+      let entry
+      let wallClockTimer
+      let wallClockTimedOut = false
+      let mustEvictOnFinish = false
 
       try {
-        agent.followup({
-          id: MessageId(randomUUID()),
-          role: 'user',
-          content: [{ type: 'text', text: payload.prompt?.text ?? '' }],
-          source: { kind: 'user' },
+        this.persistence?.bindTurnScope?.(sessionId, {
+          tenantId: payload.tenantId,
+          projectId: payload.projectId,
+          ownerUserId: payload.userId,
+          preset: payload.preset,
+          ownerGeneration: payload.ownerGeneration,
+          requestId: payload.requestId,
         })
-        await agent.whenIdle()
-        await this.ctx.serial('session/flush', agent.session)
+        if (payload.delegatedAuth?.llmProxyUrl) {
+          this.turnCredentials?.set(sessionId, {
+            llmProxyUrl: payload.delegatedAuth.llmProxyUrl,
+            llmToken: payload.delegatedAuth.llmToken,
+          })
+        }
+
+        entry = await this.#ensureHandle(sessionId, {
+          tenantId: payload.tenantId,
+          projectId: payload.projectId,
+          userId: payload.userId,
+          provider,
+          model,
+          preset: payload.preset,
+          budget: payload.budget,
+          delegatedAuth: payload.delegatedAuth,
+          requestId: payload.requestId,
+        })
+
+        entry.abortReason = undefined
+        entry.turnAuth.current = payload.delegatedAuth
+        entry.turnBudget.current = payload.budget
+        entry.turnSink.current = (proposal) => {
+          proposals.push(proposal)
+          writeFrame({ type: 'approval_required', proposal })
+        }
+
+        clearTimeout(entry.evictTimer)
+        entry.turnActive = true
+        const agent = entry.handle.agent
+
+        const maxWallClockMs = Number(payload.budget?.maxWallClockMs)
+        if (Number.isFinite(maxWallClockMs) && maxWallClockMs > 0) {
+          wallClockTimer = setTimeout(() => {
+            wallClockTimedOut = true
+            agent.cancel({
+              kind: 'user',
+              reason: `Turn wall-clock budget exceeded (${maxWallClockMs}ms)`,
+            })
+          }, maxWallClockMs)
+          wallClockTimer.unref?.()
+        }
+
+        let turnEndReason = 'completed'
+        const offStream = this.ctx.on('agent/assistant-stream', ({ agent: src, frame }) => {
+          if (src.id !== sessionId) return
+          if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
+            writeFrame({ type: 'text_delta', delta: frame.chunk.text })
+          }
+        })
+        const offSessionEvent = this.ctx.on('session/event', (session, event) => {
+          if (session.id !== sessionId) return
+          if (event.type === 'turn/start') {
+            writeFrame({ type: 'turn_started', sessionId, seq: event.seq })
+          } else if (event.type === 'tool/call') {
+            writeFrame({ type: 'tool_call', seq: event.seq, callId: event.data.callId, name: event.data.name, args: event.data.arguments })
+          } else if (event.type === 'tool/result') {
+            writeFrame({ type: 'tool_result', seq: event.seq, callId: event.data.callId, isError: event.data.isError })
+          } else if (event.type === 'turn/end') {
+            turnEndReason = event.data?.reason?.kind ?? 'completed'
+          }
+        })
+
+        try {
+          agent.followup({
+            id: MessageId(randomUUID()),
+            role: 'user',
+            content: [{ type: 'text', text: payload.prompt?.text ?? '' }],
+            source: { kind: 'user' },
+          })
+          await agent.whenIdle()
+          if (entry.abortReason !== 'lease_lost') {
+            await this.ctx.serial('session/flush', agent.session)
+          }
+        } finally {
+          clearTimeout(wallClockTimer)
+          offStream()
+          offSessionEvent()
+          if (entry) {
+            entry.turnSink.current = undefined
+            entry.turnAuth.current = undefined
+          }
+        }
+
+        if (entry.abortReason === 'lease_lost') {
+          mustEvictOnFinish = true
+          writeFrame({
+            type: 'turn_error',
+            sessionId,
+            code: 'LEASE_LOST',
+            message: 'Session write lease was lost or renewal failed; Turn aborted to prevent split-brain',
+          })
+        } else {
+          const finalReason = wallClockTimedOut
+            ? 'wall_clock_timeout'
+            : (entry.abortReason || turnEndReason)
+          writeFrame({
+            type: 'turn_ended',
+            sessionId,
+            seq: agent.session.seq - 1,
+            reason: finalReason,
+            lastDurableSeq: agent.session.seq - 1,
+            proposals,
+          })
+        }
+      } catch (err) {
+        writeFrame({
+          type: 'turn_error',
+          sessionId,
+          code: err?.code ?? 'WORKER_ERROR',
+          message: err?.message ?? String(err),
+        })
       } finally {
         clearTimeout(wallClockTimer)
-        offStream()
-        offSessionEvent()
+        this.#inFlightTurns.delete(sessionId)
+        this.#inFlightPromises.delete(sessionId)
+        this.#activeTurns = Math.max(0, this.#activeTurns - 1)
+        if (this.#activeTurns === 0) this.#idleSinceMs = Date.now()
+        this.turnCredentials?.delete(sessionId)
         if (entry) {
-          entry.turnSink.current = undefined
-          entry.turnAuth.current = undefined
+          entry.turnActive = false
+          entry.lastActiveAt = Date.now()
+          if (mustEvictOnFinish) {
+            await this.#evictSession(sessionId).catch(() => {})
+          } else {
+            this.#scheduleEviction(sessionId, entry)
+          }
         }
+        res.end()
       }
+    })()
 
-      writeFrame({
-        type: 'turn_ended',
-        sessionId,
-        reason: wallClockTimedOut ? 'wall_clock_timeout' : turnEndReason,
-        lastDurableSeq: agent.session.seq - 1,
-        proposals,
-      })
-    } catch (err) {
-      writeFrame({
-        type: 'turn_error',
-        sessionId,
-        code: err?.code ?? 'WORKER_ERROR',
-        message: err?.message ?? String(err),
-      })
-    } finally {
-      clearTimeout(wallClockTimer)
-      this.#inFlightTurns.delete(sessionId)
-      this.#activeTurns = Math.max(0, this.#activeTurns - 1)
-      if (this.#activeTurns === 0) this.#idleSinceMs = Date.now()
-      this.turnCredentials?.delete(sessionId)
-      if (entry) {
-        entry.turnActive = false
-        entry.lastActiveAt = Date.now()
-        this.#scheduleEviction(sessionId, entry)
-      }
-      res.end()
-    }
+    this.#inFlightPromises.set(sessionId, turnExecution)
+    await turnExecution
   }
 
   async #ensureHandle(sessionId, opts) {
     const domainKey = [...(opts.delegatedAuth?.allowedDomains ?? [])].sort().join(',')
     const existing = this.#handles.get(sessionId)
     if (existing) {
-      // If allowedDomains changed (e.g. preset switch), evict and re-resume so fresh MCP tools are registered
       if (existing.domainKey === domainKey && existing.provider === opts.provider && existing.model === opts.model) {
         return existing
       }
       await this.#evictSession(sessionId)
-      // Re-bind turn scope after eviction cleared it
       this.persistence?.bindTurnScope?.(sessionId, {
         tenantId: opts.tenantId,
         projectId: opts.projectId,
         ownerUserId: opts.userId,
         preset: opts.preset,
+        requestId: opts.requestId,
       })
     }
 
@@ -335,6 +448,8 @@ export class SceneMillHttpWorker {
       await registerScopedScenemillTools(agentCtx, {
         turnAuthRef: turnAuth,
         allowedDomains: opts.delegatedAuth?.allowedDomains,
+        persistenceBaseUrl: this.persistence?.baseUrl,
+        internalSecret: this.internalSecret,
         fetchImpl: this.fetchImpl,
         onProposal: (proposal) => turnSink.current?.(proposal),
       })
@@ -360,12 +475,15 @@ export class SceneMillHttpWorker {
     const entry = {
       handle,
       tenantId: opts.tenantId,
+      projectId: opts.projectId,
+      userId: opts.userId,
       domainKey,
       provider: opts.provider,
       model: opts.model,
       lastActiveAt: Date.now(),
       evictTimer: undefined,
       turnActive: false,
+      abortReason: undefined,
       turnSink,
       turnAuth,
       turnBudget,
@@ -394,17 +512,32 @@ export class SceneMillHttpWorker {
   }
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = []
-    req.on('data', (c) => chunks.push(c))
+    let totalBytes = 0
+    let aborted = false
+    req.on('data', (c) => {
+      if (aborted) return
+      totalBytes += c.length
+      if (totalBytes > maxBytes) {
+        aborted = true
+        req.pause()
+        reject(new PayloadTooLargeError(maxBytes))
+        return
+      }
+      chunks.push(c)
+    })
     req.on('end', () => {
+      if (aborted) return
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))
       } catch (err) {
         reject(err)
       }
     })
-    req.on('error', reject)
+    req.on('error', (err) => {
+      if (!aborted) reject(err)
+    })
   })
 }

@@ -9,7 +9,7 @@ import java.util.Map;
 
 /**
  * Internal persistence gateway consumed by DSH Worker's `scenemill-session-http` plugin.
- * Guarded by `X-Internal-Worker-Secret` in SecurityConfig.
+ * Guarded by `ROLE_INTERNAL_WORKER` via `InternalAuthFilter` in SecurityConfig.
  */
 @RestController
 @RequestMapping("/internal/v1/persistence/sessions")
@@ -96,6 +96,8 @@ public class AgentPersistenceController {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", ex.getMessage()));
         } catch (AgentPersistenceService.SessionNotFoundException ex) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", ex.getMessage()));
+        } catch (AgentPersistenceService.PayloadTooLargeException ex) {
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Map.of("error", ex.getMessage()));
         }
     }
 
@@ -106,8 +108,8 @@ public class AgentPersistenceController {
             @RequestBody LeaseRequest req
     ) {
         try {
-            persistenceService.flushLease(tenantId, sessionId, req.workerId(), req.generation());
-            return ResponseEntity.ok(Map.of("ok", true));
+            var res = persistenceService.flushLease(tenantId, sessionId, req.workerId(), req.generation());
+            return ResponseEntity.ok(Map.of("ok", true, "generation", res.generation(), "cancelRequested", res.cancelRequested()));
         } catch (AgentPersistenceService.FencingGenerationMismatchException ex) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", ex.getMessage()));
         }
@@ -120,8 +122,12 @@ public class AgentPersistenceController {
             @RequestBody LeaseRequest req
     ) {
         try {
-            persistenceService.renewLease(tenantId, sessionId, req.workerId(), req.generation());
-            return ResponseEntity.ok(Map.of("renewed", true, "generation", req.generation()));
+            var res = persistenceService.renewLease(tenantId, sessionId, req.workerId(), req.generation());
+            return ResponseEntity.ok(Map.of(
+                    "renewed", true,
+                    "generation", res.generation(),
+                    "cancelRequested", res.cancelRequested()
+            ));
         } catch (AgentPersistenceService.FencingGenerationMismatchException ex) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", ex.getMessage()));
         }

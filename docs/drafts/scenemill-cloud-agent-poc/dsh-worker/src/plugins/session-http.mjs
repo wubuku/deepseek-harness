@@ -15,7 +15,8 @@ import {
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 
 const LIVE_WRITE_BATCH_DELAY_MS = 150
-const DEFAULT_LEASE_RENEW_INTERVAL_MS = 10_000
+const DEFAULT_LEASE_RENEW_INTERVAL_MS = 3_000
+const MAX_CONSECUTIVE_RENEW_FAILURES = 2
 
 class HttpSessionHandle {
   // Cordis resolves service methods through a proxy. ECMAScript `#private` fields
@@ -32,6 +33,7 @@ class HttpSessionHandle {
   _materialized
   _generation
   _tenantId
+  _consecutiveRenewFailures = 0
 
   constructor(storage, id, header, access, state) {
     this.storage = storage
@@ -56,10 +58,22 @@ class HttpSessionHandle {
     if (!Number.isFinite(intervalMs) || intervalMs <= 0) return
     this._renewTimer = setInterval(() => {
       if (this._closing !== undefined) return
-      this.storage.renewLease(this.id, this._tenantId, this._generation).catch((err) => {
-        // If another worker fenced us out, stop renewing; the next append/flush surfaces SessionOwnershipLostError.
+      this.storage.renewLease(this.id, this._tenantId, this._generation).then((res) => {
+        this._consecutiveRenewFailures = 0
+        if (res?.cancelRequested === true) {
+          this._stopLeaseHeartbeat()
+          this.storage.notifyOwnershipAbort(this.id, 'cancelled_remotely')
+        }
+      }).catch((err) => {
         if (err instanceof SessionOwnershipLostError) {
           this._stopLeaseHeartbeat()
+          this.storage.notifyOwnershipAbort(this.id, 'lease_lost')
+          return
+        }
+        this._consecutiveRenewFailures += 1
+        if (this._consecutiveRenewFailures >= MAX_CONSECUTIVE_RENEW_FAILURES) {
+          this._stopLeaseHeartbeat()
+          this.storage.notifyOwnershipAbort(this.id, 'lease_lost')
         }
       })
     }, intervalMs)
@@ -217,6 +231,7 @@ export class HttpSessionPersistence extends SessionPersistence {
   _writers = new Map()
   _openHandles = new Set()
   _sessionScopes = new Map()
+  _onOwnershipAbort
 
   constructor(ctx, config) {
     super(ctx)
@@ -225,6 +240,18 @@ export class HttpSessionPersistence extends SessionPersistence {
     this.workerId = config.workerId
     this.leaseRenewIntervalMs = config.leaseRenewIntervalMs ?? DEFAULT_LEASE_RENEW_INTERVAL_MS
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
+  }
+
+  setOwnershipAbortHandler(handler) {
+    this._onOwnershipAbort = handler
+  }
+
+  notifyOwnershipAbort(sessionId, reason) {
+    try {
+      this._onOwnershipAbort?.(sessionId, reason)
+    } catch (err) {
+      this.ctx.logger?.warn(`session-http: ownership abort handler error for ${sessionId}: ${String(err)}`)
+    }
   }
 
   bindTurnScope(sessionId, scope) {
@@ -238,9 +265,6 @@ export class HttpSessionPersistence extends SessionPersistence {
     this._sessionScopes.delete(sessionId)
   }
 
-  /**
-   * Fail-closed tenant scope resolution: never falls back to a silent default tenant.
-   */
   _requireScope(sessionId) {
     const scope = this._sessionScopes.get(sessionId)
     if (!scope || typeof scope.tenantId !== 'string' || scope.tenantId.trim().length === 0) {
@@ -265,7 +289,7 @@ export class HttpSessionPersistence extends SessionPersistence {
       inheritedEventCount: options?.inheritedEventCount ?? 0,
       workerId: this.workerId,
       expectedGeneration: scope.ownerGeneration,
-    }, options?.signal)
+    }, options?.signal, scope.requestId)
 
     if (res.status === 409) throw new SessionAlreadyExistsError(snapshot.id)
     if (!res.ok) throw new Error(`persistence create failed (${res.status}): ${await res.text()}`)
@@ -293,7 +317,7 @@ export class HttpSessionPersistence extends SessionPersistence {
       access,
       workerId: this.workerId,
       expectedGeneration: scope.ownerGeneration,
-    }, options?.signal)
+    }, options?.signal, scope.requestId)
 
     if (res.status === 404) throw new SessionPersistenceNotFoundError(id)
     if (res.status === 409) throw new SessionAlreadyOwnedError(id)
@@ -329,7 +353,7 @@ export class HttpSessionPersistence extends SessionPersistence {
   async stat(id, options) {
     options?.signal?.throwIfAborted()
     const scope = this._requireScope(id)
-    const res = await this._request('GET', `/sessions/${encodeURIComponent(id)}`, scope.tenantId, undefined, options?.signal)
+    const res = await this._request('GET', `/sessions/${encodeURIComponent(id)}`, scope.tenantId, undefined, options?.signal, scope.requestId)
     if (res.status === 404) return undefined
     if (!res.ok) throw new Error(`persistence stat failed (${res.status}): ${await res.text()}`)
     const data = await res.json()
@@ -342,13 +366,13 @@ export class HttpSessionPersistence extends SessionPersistence {
   }
 
   async list() {
-    // Unscoped cross-tenant listing is deliberately forbidden in multi-tenant cloud mode.
     throw new Error('session-http: unscoped cross-tenant list() is forbidden (fail-closed)')
   }
 
   async fetchEvents(id, tenantId, offset, length, signal) {
+    const scope = this._sessionScopes.get(id)
     const qs = `?offset=${encodeURIComponent(offset)}&limit=${encodeURIComponent(Math.min(length, 10000))}`
-    const res = await this._request('GET', `/sessions/${encodeURIComponent(id)}/events${qs}`, tenantId, undefined, signal)
+    const res = await this._request('GET', `/sessions/${encodeURIComponent(id)}/events${qs}`, tenantId, undefined, signal, scope?.requestId)
     if (res.status === 404) throw new SessionPersistenceNotFoundError(id)
     if (!res.ok) throw new Error(`persistence read failed (${res.status}): ${await res.text()}`)
     const data = await res.json()
@@ -356,10 +380,11 @@ export class HttpSessionPersistence extends SessionPersistence {
   }
 
   async materializeHeader(payload) {
+    const scope = this._sessionScopes.get(payload.id)
     const res = await this._request('POST', `/sessions/${encodeURIComponent(payload.id)}/flush`, payload.tenantId, {
       workerId: this.workerId,
       generation: payload.generation,
-    })
+    }, undefined, scope?.requestId)
     if (res.status === 409 || res.status === 412) {
       throw new SessionOwnershipLostError(payload.id, `fencing rejected at generation ${payload.generation}`)
     }
@@ -367,22 +392,30 @@ export class HttpSessionPersistence extends SessionPersistence {
   }
 
   async renewLease(id, tenantId, generation) {
+    const scope = this._sessionScopes.get(id)
     const res = await this._request('POST', `/sessions/${encodeURIComponent(id)}/renew`, tenantId, {
       workerId: this.workerId,
       generation,
-    })
+    }, undefined, scope?.requestId)
     if (res.status === 409 || res.status === 412) {
       throw new SessionOwnershipLostError(id, `lease renew rejected at stale generation ${generation}`)
     }
     if (!res.ok) throw new Error(`persistence renew failed (${res.status}): ${await res.text()}`)
+    try {
+      const data = await res.json()
+      return { cancelRequested: Boolean(data?.cancelRequested) }
+    } catch {
+      return { cancelRequested: false }
+    }
   }
 
   async appendEvents(payload) {
+    const scope = this._sessionScopes.get(payload.id)
     const res = await this._request('POST', `/sessions/${encodeURIComponent(payload.id)}/events`, payload.tenantId, {
       workerId: this.workerId,
       generation: payload.generation,
       events: payload.events,
-    })
+    }, undefined, scope?.requestId)
     if (res.status === 409 || res.status === 412) {
       throw new SessionOwnershipLostError(payload.id, `fencing rejected at generation ${payload.generation}`)
     }
@@ -390,10 +423,11 @@ export class HttpSessionPersistence extends SessionPersistence {
   }
 
   async releaseLease(id, tenantId, generation) {
+    const scope = this._sessionScopes.get(id)
     const res = await this._request('POST', `/sessions/${encodeURIComponent(id)}/release`, tenantId, {
       workerId: this.workerId,
       generation,
-    })
+    }, undefined, scope?.requestId)
     if (!res.ok && res.status !== 404 && res.status !== 409) {
       throw new Error(`persistence release failed (${res.status}): ${await res.text()}`)
     }
@@ -444,15 +478,19 @@ export class HttpSessionPersistence extends SessionPersistence {
     }, 'scenemill-session-http live routing')
   }
 
-  async _request(method, path, tenantId, body, signal) {
+  async _request(method, path, tenantId, body, signal, requestId) {
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-Internal-Worker-Secret': this.workerAuthKey,
+      'X-Tenant-Id': tenantId,
+      'X-Worker-Id': this.workerId,
+    }
+    if (requestId) {
+      headers['X-Request-Id'] = requestId
+    }
     return this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Internal-Worker-Secret': this.workerAuthKey,
-        'X-Tenant-Id': tenantId,
-        'X-Worker-Id': this.workerId,
-      },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     })

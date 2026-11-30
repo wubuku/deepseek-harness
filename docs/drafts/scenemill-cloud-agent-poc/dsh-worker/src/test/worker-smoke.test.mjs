@@ -136,10 +136,16 @@ function createInMemoryJavaGateway(options = {}) {
       }
       if (sub === '/renew' && init.method === 'POST') {
         if (!rec) return jsonResponse(404, { error: 'not found' })
-        if (body.generation !== rec.generation) return jsonResponse(409, { error: 'fencing mismatch' })
+        if (body.generation !== rec.generation || Date.now() > rec.leaseExpiresAt) {
+          return jsonResponse(409, { error: 'fencing mismatch or lease expired' })
+        }
         renewCalls += 1
         rec.leaseExpiresAt = Date.now() + leaseTtlMs
-        return jsonResponse(200, { renewed: true, generation: rec.generation })
+        return jsonResponse(200, {
+          renewed: true,
+          generation: rec.generation,
+          cancelRequested: Boolean(rec.cancelRequested),
+        })
       }
       if (sub === '/flush' && init.method === 'POST') {
         if (!rec) return jsonResponse(404, { error: 'not found' })
@@ -159,6 +165,16 @@ function createInMemoryJavaGateway(options = {}) {
       }
     }
 
+    if (u.pathname === '/internal/v1/persistence/proposals' && init.method === 'POST') {
+      const delegated = init.headers?.['X-Delegated-Token']
+      if (!delegated) return jsonResponse(401, { error: 'missing delegated token' })
+      return jsonResponse(200, {
+        proposalId: `prop_db_${Date.now().toString(36)}`,
+        estimatedCredits: 40,
+        status: 'PENDING',
+      })
+    }
+
     return jsonResponse(404, { error: `unhandled mock route: ${init.method} ${u.pathname}` })
   }
 
@@ -168,6 +184,14 @@ function createInMemoryJavaGateway(options = {}) {
     mcpAuthTokensSeen,
     getRenewCalls: () => renewCalls,
     failNextRelease: (status) => { releaseFailureStatus = status },
+    markCancelRequested: (sessionId) => {
+      const rec = sessions.get(sessionId)
+      if (rec) rec.cancelRequested = true
+    },
+    stealLease: (sessionId) => {
+      const rec = sessions.get(sessionId)
+      if (rec) rec.generation += 1
+    },
   }
 }
 
@@ -567,6 +591,111 @@ test('fail-closed tenant isolation, concurrent Turn 409 SESSION_BUSY, and LLM pr
     const proxyFrames = await readNdjson(proxyRes)
     const combinedText = proxyFrames.filter((f) => f.type === 'text_delta').map((f) => f.delta).join('')
     assert.ok(combinedText.includes('代理流式响应'), `expected proxied SSE text, got: ${combinedText}`)
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('heartbeat lease loss, cooperative remote cancel, graceful drain, 413 body limit, and preset switch scope preservation', async () => {
+  const gateway = createInMemoryJavaGateway({ leaseTtlMs: 5_000 })
+  const auth = 'local-test-auth'
+  const { ctx, worker, address } = await startSceneMillWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    leaseRenewIntervalMs: 30,
+    maxBodyBytes: 2048,
+    gracefulShutdownMs: 2000,
+    persistenceBaseUrl: 'http://mock-java.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+  })
+
+  const baseUrl = `http://localhost:${address.port}`
+  try {
+    // 1. Oversized request body returns 413 PAYLOAD_TOO_LARGE
+    const hugeRes = await fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify({ tenantId: 't-1', prompt: { text: 'x'.repeat(3000) } }),
+    })
+    assert.equal(hugeRes.status, 413)
+
+    // 2. Lease stolen mid-turn triggers immediate self-abort with LEASE_LOST
+    const stolenPromise = fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify({
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+        projectId: 'proj-1',
+        sessionId: 'sess-stolen-1',
+        prompt: { text: '[delay:2000] 租约被抢占测试' },
+        delegatedAuth: { mcpEndpoint: 'http://mock-java.local/mcp', mcpToken: 'tok', allowedDomains: ['character'] },
+      }),
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    gateway.stealLease('sess-stolen-1')
+    const stolenFrames = await readNdjson(await stolenPromise)
+    assert.ok(stolenFrames.some((f) => f.type === 'turn_error' && f.code === 'LEASE_LOST'))
+
+    // 3. Cooperative cancel flag returned by /renew aborts turn cleanly with cancelled_remotely
+    const cancelPromise = fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify({
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+        projectId: 'proj-1',
+        sessionId: 'sess-remotecancel-1',
+        prompt: { text: '[delay:2000] 远端协作取消测试' },
+        delegatedAuth: { mcpEndpoint: 'http://mock-java.local/mcp', mcpToken: 'tok', allowedDomains: ['character'] },
+      }),
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    gateway.markCancelRequested('sess-remotecancel-1')
+    const cancelFrames = await readNdjson(await cancelPromise)
+    assert.ok(cancelFrames.some((f) => f.type === 'turn_ended' && f.reason === 'cancelled_remotely'))
+
+    // 4. Preset switch preserves projectId & ownerUserId on rebind
+    const presetTurn1 = await fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify({
+        tenantId: 'tenant-1',
+        userId: 'user-42',
+        projectId: 'proj-42',
+        sessionId: 'sess-preset-1',
+        preset: 'script_copilot',
+        prompt: { text: '初始会话' },
+        delegatedAuth: { mcpEndpoint: 'http://mock-java.local/mcp', mcpToken: 'tok', allowedDomains: ['character'] },
+      }),
+    })
+    await readNdjson(presetTurn1)
+    const presetTurn2 = await fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify({
+        tenantId: 'tenant-1',
+        userId: 'user-42',
+        projectId: 'proj-42',
+        sessionId: 'sess-preset-1',
+        preset: 'storyboard_director',
+        prompt: { text: '切换预设继续' },
+        delegatedAuth: { mcpEndpoint: 'http://mock-java.local/mcp', mcpToken: 'tok', allowedDomains: ['storyboard'] },
+      }),
+    })
+    assert.equal(presetTurn2.status, 200)
+    await readNdjson(presetTurn2)
+    assert.equal(gateway.sessions.get('sess-preset-1').projectId, 'proj-42')
+    assert.equal(gateway.sessions.get('sess-preset-1').ownerUserId, 'user-42')
+
+    // 5. Prometheus /internal/v1/metrics endpoint exposes worker gauges
+    const metricsRes = await fetch(`${baseUrl}/internal/v1/metrics`)
+    assert.equal(metricsRes.status, 200)
+    const metricsText = await metricsRes.text()
+    assert.ok(metricsText.includes('scenemill_worker_rss_bytes'))
   } finally {
     await worker.drainAndClose()
     await ctx.fiber.dispose()

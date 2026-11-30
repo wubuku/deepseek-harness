@@ -80,6 +80,8 @@ export async function startSceneMillWorker(options = {}) {
     host: options.host ?? '0.0.0.0',
     internalSecret: options.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? 'poc-internal-shared-secret-change-in-prod',
     idleEvictMs: options.idleEvictMs ?? Number(process.env.IDLE_EVICT_MS ?? 60_000),
+    gracefulShutdownMs: options.gracefulShutdownMs ?? Number(process.env.GRACEFUL_SHUTDOWN_MS ?? 25_000),
+    maxBodyBytes: options.maxBodyBytes ?? Number(process.env.MAX_BODY_BYTES ?? 1_048_576),
     defaultProvider: options.defaultProvider ?? process.env.DEFAULT_LLM_PROVIDER ?? 'scenemill-demo',
     defaultModel: options.defaultModel ?? process.env.DEFAULT_LLM_MODEL ?? 'scenemill-scripted-v1',
     persistence,
