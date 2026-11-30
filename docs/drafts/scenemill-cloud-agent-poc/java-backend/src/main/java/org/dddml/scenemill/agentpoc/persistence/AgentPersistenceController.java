@@ -113,6 +113,20 @@ public class AgentPersistenceController {
         }
     }
 
+    @PostMapping("/{sessionId}/renew")
+    public ResponseEntity<?> renew(
+            @RequestHeader("X-Tenant-Id") String tenantId,
+            @PathVariable String sessionId,
+            @RequestBody LeaseRequest req
+    ) {
+        try {
+            persistenceService.renewLease(tenantId, sessionId, req.workerId(), req.generation());
+            return ResponseEntity.ok(Map.of("renewed", true, "generation", req.generation()));
+        } catch (AgentPersistenceService.FencingGenerationMismatchException ex) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", ex.getMessage()));
+        }
+    }
+
     @PostMapping("/{sessionId}/release")
     public ResponseEntity<?> release(
             @RequestHeader("X-Tenant-Id") String tenantId,

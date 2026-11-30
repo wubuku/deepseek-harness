@@ -217,6 +217,34 @@ public class AgentPersistenceService {
         });
     }
 
+    public void renewLease(String tenantId, String sessionId, String workerId, long generation) {
+        txTemplate.executeWithoutResult(status -> {
+            tenantGucHelper.bindTransactionLocalTenant(tenantId);
+            assertAndRenewLease(sessionId, workerId, generation);
+        });
+    }
+
+    public Optional<LeaseInfo> findActiveLease(String tenantId, String sessionId) {
+        return txTemplate.execute(status -> {
+            tenantGucHelper.bindTransactionLocalTenant(tenantId);
+            List<LeaseInfo> rows = jdbcTemplate.query(
+                    """
+                    SELECT owner_worker_id, generation, lease_expires_at
+                      FROM agent_session_lease
+                     WHERE session_id = ?
+                       AND lease_expires_at > NOW()
+                    """,
+                    (rs, i) -> new LeaseInfo(
+                            rs.getString("owner_worker_id"),
+                            rs.getLong("generation"),
+                            rs.getObject("lease_expires_at", OffsetDateTime.class)
+                    ),
+                    sessionId
+            );
+            return rows.stream().findFirst();
+        });
+    }
+
     public void releaseLease(String tenantId, String sessionId, String workerId, long generation) {
         txTemplate.executeWithoutResult(status -> {
             tenantGucHelper.bindTransactionLocalTenant(tenantId);
@@ -303,6 +331,8 @@ public class AgentPersistenceService {
     ) {}
 
     public record AppendResult(int lastSeq, long revision) {}
+
+    public record LeaseInfo(String ownerWorkerId, long generation, OffsetDateTime leaseExpiresAt) {}
 
     public static class SessionAlreadyExistsException extends RuntimeException {
         public SessionAlreadyExistsException(String id) { super("Session already exists: " + id); }

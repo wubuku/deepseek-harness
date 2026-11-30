@@ -66,12 +66,22 @@ class AgentPersistenceFencingTest {
         ));
         assertThat(appended.lastSeq()).isEqualTo(0);
 
-        // Worker-1 releases lease; Worker-2 opens for write -> generation advances to 2
+        // Worker-1 renews active lease at generation 1 -> succeeds and active lease is observable
+        persistenceService.renewLease("tenant-A", "sess-rls-1", "worker-1", 1L);
+        var activeLease = persistenceService.findActiveLease("tenant-A", "sess-rls-1");
+        assertThat(activeLease).isPresent();
+        assertThat(activeLease.get().ownerWorkerId()).isEqualTo("worker-1");
+        assertThat(activeLease.get().generation()).isEqualTo(1L);
+
+        // Worker-1 releases lease; active lease clears; Worker-2 opens for write -> generation advances to 2
         persistenceService.releaseLease("tenant-A", "sess-rls-1", "worker-1", 1L);
+        assertThat(persistenceService.findActiveLease("tenant-A", "sess-rls-1")).isEmpty();
         var reopened = persistenceService.openSession("tenant-A", "sess-rls-1", "write", "worker-2");
         assertThat(reopened.generation()).isEqualTo(2L);
 
-        // Stale Worker-1 attempts append at generation 1 -> MUST be fenced!
+        // Stale Worker-1 attempts renew or append at generation 1 -> MUST be fenced!
+        assertThatThrownBy(() -> persistenceService.renewLease("tenant-A", "sess-rls-1", "worker-1", 1L))
+                .isInstanceOf(AgentPersistenceService.FencingGenerationMismatchException.class);
         assertThatThrownBy(() -> persistenceService.appendEvents("tenant-A", "sess-rls-1", "worker-1", 1L, List.of(
                 Map.of("seq", 1, "type", "turn/end", "data", Map.of())
         ))).isInstanceOf(AgentPersistenceService.FencingGenerationMismatchException.class);

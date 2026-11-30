@@ -2,10 +2,12 @@ package org.dddml.scenemill.agentpoc.orchestrator;
 
 import org.dddml.scenemill.agentpoc.config.AgentPocProperties;
 import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 import java.util.Map;
@@ -42,13 +44,21 @@ public class DshWorkerClient {
                 .timeout(Duration.ofSeconds(timeoutSec));
     }
 
-    public Map<String, Object> cancelSession(String sessionId) {
+    public CancelOutcome cancelSession(String sessionId) {
         return webClient.post()
                 .uri("/internal/v1/sessions/{sessionId}/cancel", sessionId)
-                .retrieve()
-                .bodyToMono(new ParameterizedTypeReference<Map<String, Object>>() {})
+                .exchangeToMono(response -> {
+                    if (response.statusCode().is2xxSuccessful()) {
+                        return response.bodyToMono(new ParameterizedTypeReference<Map<String, Object>>() {})
+                                .map(body -> new CancelOutcome(true, "CANCELLED", body));
+                    }
+                    if (response.statusCode().value() == HttpStatus.NOT_FOUND.value()) {
+                        return Mono.just(new CancelOutcome(false, "NOT_ON_THIS_WORKER", Map.of()));
+                    }
+                    return Mono.just(new CancelOutcome(false, "WORKER_ERROR", Map.of("httpStatus", response.statusCode().value())));
+                })
                 .timeout(Duration.ofSeconds(15))
-                .onErrorReturn(Map.of("cancelled", false, "reason", "worker unreachable"))
+                .onErrorReturn(new CancelOutcome(false, "WORKER_UNREACHABLE", Map.of()))
                 .block();
     }
 
@@ -60,4 +70,6 @@ public class DshWorkerClient {
                 .timeout(Duration.ofSeconds(5))
                 .block();
     }
+
+    public record CancelOutcome(boolean cancelled, String status, Map<String, Object> body) {}
 }

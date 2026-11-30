@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -20,8 +21,10 @@ import java.util.UUID;
  * Frontend-facing BFF Controller for SceneMill web-studio / circle-web-app.
  *
  * - Enforces ScenemillPrincipal + project ACL (404 on unauthorized project)
- * - Mints short-lived per-turn delegated MCP tokens
+ * - Verifies existing session project ownership before starting a Turn
+ * - Mints short-lived per-turn delegated MCP & LLM tokens
  * - Streams DSH Worker NDJSON frames out as standard SSE (non-transactional)
+ * - Uses active lease metadata to report explicit multi-replica cancel outcomes
  */
 @RestController
 @RequestMapping("/api/agent/sessions")
@@ -54,30 +57,41 @@ public class AgentSessionController {
             throw new ProjectAccessDeniedException(request.projectId());
         }
 
-        List<String> allowedDomains = resolveDomainsForPreset(request.preset());
-        String mcpToken = tokenService.issueTurnToken(principal, request.projectId(), sessionId, allowedDomains);
+        // Prevent cross-project session reuse within the same tenant
+        var existing = persistenceService.statSession(principal.tenantId(), sessionId);
+        if (existing.isPresent() && !existing.get().projectId().equals(request.projectId())) {
+            throw new ProjectAccessDeniedException(request.projectId());
+        }
 
-        Map<String, Object> workerPayload = Map.of(
-                "requestId", "req_" + UUID.randomUUID().toString().substring(0, 8),
-                "tenantId", principal.tenantId(),
-                "userId", principal.userId(),
-                "projectId", request.projectId(),
-                "sessionId", sessionId,
-                "preset", request.preset() == null ? "script_copilot" : request.preset(),
-                "prompt", Map.of("text", request.text()),
-                "delegatedAuth", Map.of(
-                        "mcpEndpoint", props.publicMcpUrl(),
-                        "mcpToken", mcpToken,
-                        "allowedDomains", allowedDomains,
-                        "llmProxyUrl", props.llmProxyUrl(),
-                        "llmToken", mcpToken
-                ),
-                "budget", Map.of(
-                        "maxSteps", 12,
-                        "maxToolCalls", 24,
-                        "maxWallClockMs", props.turnTimeoutSeconds() * 1000
-                )
-        );
+        List<String> allowedDomains = resolveDomainsForPreset(request.preset());
+        String delegatedToken = tokenService.issueTurnToken(principal, request.projectId(), sessionId, allowedDomains);
+
+        Map<String, Object> workerPayload = new LinkedHashMap<>();
+        workerPayload.put("requestId", "req_" + UUID.randomUUID().toString().substring(0, 8));
+        workerPayload.put("tenantId", principal.tenantId());
+        workerPayload.put("userId", principal.userId());
+        workerPayload.put("projectId", request.projectId());
+        workerPayload.put("sessionId", sessionId);
+        workerPayload.put("preset", request.preset() == null ? "script_copilot" : request.preset());
+        if (request.provider() != null && !request.provider().isBlank()) {
+            workerPayload.put("provider", request.provider());
+        }
+        if (request.model() != null && !request.model().isBlank()) {
+            workerPayload.put("model", request.model());
+        }
+        workerPayload.put("prompt", Map.of("text", request.text()));
+        workerPayload.put("delegatedAuth", Map.of(
+                "mcpEndpoint", props.publicMcpUrl(),
+                "mcpToken", delegatedToken,
+                "allowedDomains", allowedDomains,
+                "llmProxyUrl", props.llmProxyUrl(),
+                "llmToken", delegatedToken
+        ));
+        workerPayload.put("budget", Map.of(
+                "maxSteps", 12,
+                "maxToolCalls", 24,
+                "maxWallClockMs", props.turnTimeoutSeconds() * 1000
+        ));
 
         SseEmitter emitter = new SseEmitter(props.turnTimeoutSeconds() * 1000 + 10_000L);
         workerClient.streamTurnNdjson(workerPayload).subscribe(
@@ -91,10 +105,6 @@ public class AgentSessionController {
                     }
                 },
                 err -> {
-                    // A Worker that dies mid-Turn (restart, OOM kill, eviction) closes the
-                    // NDJSON stream. Report that as a typed frame the client can render and
-                    // retry; propagating the transport error would surface a 500 after the
-                    // SSE response has already started.
                     try {
                         emitter.send(SseEmitter.event().name("agent").data(
                                 Map.of("type", "turn_error", "sessionId", sessionId,
@@ -102,7 +112,7 @@ public class AgentSessionController {
                                         "message", "DSH Worker stream closed before the Turn finished; "
                                                 + "durable events recorded so far can be replayed")));
                     } catch (IOException ignored) {
-                        // The browser is already gone; nothing to deliver.
+                        // Browser is already gone.
                     }
                     emitter.complete();
                 },
@@ -119,7 +129,40 @@ public class AgentSessionController {
         if (persistenceService.statSession(principal.tenantId(), sessionId).isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "session not found"));
         }
-        return ResponseEntity.ok(workerClient.cancelSession(sessionId));
+
+        var activeLease = persistenceService.findActiveLease(principal.tenantId(), sessionId);
+        if (activeLease.isEmpty()) {
+            return ResponseEntity.ok(Map.of(
+                    "cancelled", false,
+                    "status", "ALREADY_IDLE",
+                    "sessionId", sessionId
+            ));
+        }
+
+        var outcome = workerClient.cancelSession(sessionId);
+        if (outcome.cancelled()) {
+            return ResponseEntity.ok(Map.of(
+                    "cancelled", true,
+                    "status", "CANCELLED",
+                    "sessionId", sessionId,
+                    "ownerWorkerId", activeLease.get().ownerWorkerId()
+            ));
+        }
+        if ("NOT_ON_THIS_WORKER".equals(outcome.status())) {
+            // In a multi-replica deployment, surface explicit routing conflict instead of silent 404
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                    "cancelled", false,
+                    "status", "OWNED_BY_OTHER_WORKER",
+                    "sessionId", sessionId,
+                    "ownerWorkerId", activeLease.get().ownerWorkerId()
+            ));
+        }
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
+                "cancelled", false,
+                "status", outcome.status(),
+                "sessionId", sessionId,
+                "ownerWorkerId", activeLease.get().ownerWorkerId()
+        ));
     }
 
     @GetMapping("/{sessionId}/events")
@@ -138,7 +181,6 @@ public class AgentSessionController {
 
     @ExceptionHandler(ProjectAccessDeniedException.class)
     public ResponseEntity<Map<String, Object>> handleAccessDenied() {
-        // SceneMill rule: unauthorized project access returns 404 to prevent existence leakage
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "project not found"));
     }
 
@@ -149,7 +191,7 @@ public class AgentSessionController {
         return List.of("script", "character");
     }
 
-    public record TurnRequest(String projectId, String preset, String text) {}
+    public record TurnRequest(String projectId, String preset, String text, String provider, String model) {}
 
     static class ProjectAccessDeniedException extends RuntimeException {
         ProjectAccessDeniedException(String projectId) {
