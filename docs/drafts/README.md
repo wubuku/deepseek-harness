@@ -627,6 +627,7 @@ Browser-Native DSH、assistant-ui 和 CopilotKit 三套基础 PoC 共用同一�
 
 - 新增研究草稿时，先判断它属于哪条研究轴，再在本文对应表格和阅读路径中加入入口。
 - 新增 `docs/drafts/*.md` 时，把文件登记到 `scripts/translation-pairing.manifest.json` 的 `excluded` 清单；本目录是中文研究草稿集合，不自动要求英文 counterpart。
+- 改动上游已有文件（而非新增研究目录）前，先读[上游合并冲突最小化规范](upstream-merge-conflict-policy.md)：独立目录优先、最小增量、生成文件用生成器重建、测试用稳定锚点。
 - 新增 PoC 文件时，先更新 [PoC README](browser-native-dsh-poc/README.md) 的目录边界和验证入口；当前 v2 字段与行为引用 backend/providers 和对应测试，未来要求放在 v2 规划中；[protocol.md](browser-native-dsh-poc/protocol.md)只保留旧版独立实验协议。
 - 研究文档中的“已验证”和“建议”必须显式区分；运行时行为以源码和测试为准，设计目标以实施方案为准。
 - `docs/drafts/` 当前不在 VitePress 网站的公开页面清单中；不要把这里的研究草稿误当作已发布用户文档。需要正式发布时，应先迁移到合适的 `docs/` owner，并按双语和网站 manifest 规则处理。
