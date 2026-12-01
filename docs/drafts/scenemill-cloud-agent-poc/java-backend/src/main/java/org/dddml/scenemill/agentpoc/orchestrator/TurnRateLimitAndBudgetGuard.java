@@ -60,17 +60,29 @@ public class TurnRateLimitAndBudgetGuard {
         int maxConcurrent = props.effectiveMaxConcurrentTurnsPerTenant();
         AtomicInteger localInFlight = inFlightTurnsByTenant.computeIfAbsent(tenantId, key -> new AtomicInteger(0));
 
+        // One lease snapshot per claim. The local counter is the authoritative
+        // in-process guard, so re-reading leases on every CAS retry would only
+        // add database load during contention without changing the decision.
+        int dbActiveLeases = persistenceService.countActiveLeasesForTenant(tenantId);
+        if (dbActiveLeases >= maxConcurrent) {
+            log.warn(
+                    "Rate limit rejected tenant={} localInFlight={} dbActiveLeases={} limit={}",
+                    tenantId, localInFlight.get(), dbActiveLeases, maxConcurrent
+            );
+            throw new RateLimitExceededException(
+                    "Tenant active concurrent turns reached limit (" + dbActiveLeases + "/" + maxConcurrent + ")"
+            );
+        }
+
         while (true) {
             int local = localInFlight.get();
-            int dbActiveLeases = persistenceService.countActiveLeasesForTenant(tenantId);
-            int effectiveInFlight = Math.max(local, dbActiveLeases);
-            if (effectiveInFlight >= maxConcurrent) {
+            if (local >= maxConcurrent) {
                 log.warn(
                         "Rate limit rejected tenant={} localInFlight={} dbActiveLeases={} limit={}",
                         tenantId, local, dbActiveLeases, maxConcurrent
                 );
                 throw new RateLimitExceededException(
-                        "Tenant active concurrent turns reached limit (" + effectiveInFlight + "/" + maxConcurrent + ")"
+                        "Tenant active concurrent turns reached limit (" + local + "/" + maxConcurrent + ")"
                 );
             }
             if (localInFlight.compareAndSet(local, local + 1)) {

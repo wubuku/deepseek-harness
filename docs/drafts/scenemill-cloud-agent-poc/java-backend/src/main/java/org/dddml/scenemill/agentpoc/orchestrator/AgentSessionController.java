@@ -150,44 +150,46 @@ public class AgentSessionController {
             ));
 
             emitter = new SseEmitter(props.effectiveTurnTimeoutSeconds() * 1000 + 10_000L);
-            emitter.onCompletion(releaseSlotOnce::run);
-            emitter.onTimeout(releaseSlotOnce::run);
-            emitter.onError(t -> releaseSlotOnce.run());
 
             String tenantId = principal.tenantId();
-            workerClient.streamTurnNdjson(workerPayload).subscribe(
-                    line -> {
-                        if (line == null || line.isBlank()) return;
-                        FrameMeta meta = extractFrameMeta(line);
-                        streamBroadcaster.publish(tenantId, sessionId, meta.seq(), line, meta.terminal());
-                        try {
-                            SseEmitter.SseEventBuilder ev = SseEmitter.event().name("agent").data(line);
-                            if (meta.seq() != null) {
-                                ev.id(String.valueOf(meta.seq()));
+            // The slot belongs to the Worker stream, not to the SSE response:
+            // a browser that disconnects early must not free capacity while the
+            // Turn still runs. doFinally fires exactly once for complete, error,
+            // or cancellation; the synchronous catch below covers failures before
+            // subscription, so no emitter lifecycle hook is needed.
+            workerClient.streamTurnNdjson(workerPayload)
+                    .doFinally(signal -> releaseSlotOnce.run())
+                    .subscribe(
+                            line -> {
+                                if (line == null || line.isBlank()) return;
+                                FrameMeta meta = extractFrameMeta(line);
+                                streamBroadcaster.publish(tenantId, sessionId, meta.seq(), line, meta.terminal());
+                                try {
+                                    SseEmitter.SseEventBuilder ev = SseEmitter.event().name("agent").data(line);
+                                    if (meta.seq() != null) {
+                                        ev.id(String.valueOf(meta.seq()));
+                                    }
+                                    emitter.send(ev);
+                                } catch (IOException ex) {
+                                    // Browser disconnected; Worker turn keeps running durably in PG
+                                    emitter.complete();
+                                }
+                            },
+                            err -> {
+                                String errJson = "{\"type\":\"turn_error\",\"sessionId\":\"" + sessionId
+                                        + "\",\"code\":\"WORKER_UNAVAILABLE\",\"message\":\"DSH Worker stream closed before Turn finished; durable events can be replayed\"}";
+                                streamBroadcaster.publish(tenantId, sessionId, null, errJson, true);
+                                try {
+                                    emitter.send(SseEmitter.event().name("agent").data(errJson));
+                                } catch (IOException ignored) {
+                                    // Browser is already gone.
+                                }
+                                emitter.complete();
+                            },
+                            () -> {
+                                emitter.complete();
                             }
-                            emitter.send(ev);
-                        } catch (IOException ex) {
-                            // Browser disconnected; Worker turn keeps running durably in PG
-                            emitter.complete();
-                        }
-                    },
-                    err -> {
-                        releaseSlotOnce.run();
-                        String errJson = "{\"type\":\"turn_error\",\"sessionId\":\"" + sessionId
-                                + "\",\"code\":\"WORKER_UNAVAILABLE\",\"message\":\"DSH Worker stream closed before Turn finished; durable events can be replayed\"}";
-                        streamBroadcaster.publish(tenantId, sessionId, null, errJson, true);
-                        try {
-                            emitter.send(SseEmitter.event().name("agent").data(errJson));
-                        } catch (IOException ignored) {
-                            // Browser is already gone.
-                        }
-                        emitter.complete();
-                    },
-                    () -> {
-                        releaseSlotOnce.run();
-                        emitter.complete();
-                    }
-            );
+                    );
         } catch (RuntimeException ex) {
             releaseSlotOnce.run();
             throw ex;
