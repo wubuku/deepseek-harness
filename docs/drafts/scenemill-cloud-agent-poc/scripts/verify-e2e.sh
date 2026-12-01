@@ -36,14 +36,20 @@ JWT_TENANT_A_EXTERNAL_OTHER="$(sign_hs256_jwt "user-ext" "tenant-alpha" "EXTERNA
 JWT_TENANT_B_PRODUCER="$(sign_hs256_jwt "user-beta" "tenant-beta" "PRODUCER" "[]")"
 
 echo "[1/9] Waiting for Java Control Plane & Prometheus endpoint..."
+# `curl ... | grep -q` races under pipefail: grep exits on first match and curl
+# then dies with a write error (exit 23) if it still has body bytes to flush.
+# Capture first, match second.
 for i in $(seq 1 30); do
-  if curl -sf "${JAVA_BASE}/actuator/health" | grep -q '"status":"UP"'; then
+  HEALTH_BODY="$(curl -sf "${JAVA_BASE}/actuator/health" || true)"
+  if echo "${HEALTH_BODY}" | grep -q '"status":"UP"'; then
     break
   fi
   sleep 2
 done
-curl -sf "${JAVA_BASE}/actuator/health" | grep -q '"status":"UP"'
-curl -sf "${JAVA_BASE}/actuator/prometheus" | grep -q 'jvm_memory_used_bytes'
+HEALTH_BODY="$(curl -sf "${JAVA_BASE}/actuator/health")"
+echo "${HEALTH_BODY}" | grep -q '"status":"UP"'
+PROMETHEUS_BODY="$(curl -sf "${JAVA_BASE}/actuator/prometheus")"
+echo "${PROMETHEUS_BODY}" | grep -q 'jvm_memory_used_bytes'
 
 echo "[2/9] Verifying legacy X-Demo-* header auth is rejected with 401..."
 LEGACY_STATUS="$(curl -s -o /dev/null -w "%{http_code}" "${JAVA_BASE}/api/agent/sessions/${SESSION_ID}/events" \

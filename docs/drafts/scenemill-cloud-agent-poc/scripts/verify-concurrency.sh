@@ -103,6 +103,10 @@ done
 curl -sf "${JAVA_BASE}/actuator/health" >/dev/null
 worker_health >/dev/null
 
+echo " -> starting RSS sampler (runs across both phases)"
+start_mem_sampling "${TMP_DIR}/mem.log" $$ &
+SAMPLER_PID=$!
+
 echo "[2/5] Phase A: single tenant bursts ${BURST} concurrent Turns (limit 5)..."
 RL_TENANT="tenant-ratelimit-$(date +%s)"
 RL_JWT="$(sign_jwt "${RL_TENANT}" "user-ratelimit")"
@@ -146,9 +150,6 @@ for t in $(seq 1 "${TENANTS}"); do
 done
 
 echo " -> launching ${EXPECTED_TOTAL} Turns with RSS sampling"
-SAMPLER_PID=""
-start_mem_sampling "${TMP_DIR}/mem.log" $$ &
-SAMPLER_PID=$!
 
 for pid in ${MULTI_PIDS}; do wait "${pid}" || true; done
 # Stop the sampler's process group; SIGTERM to the subshell alone would leave
