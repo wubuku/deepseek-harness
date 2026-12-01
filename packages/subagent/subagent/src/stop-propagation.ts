@@ -12,7 +12,7 @@
  * @module @deepseek-ai/dsh-subagent
  */
 
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent'
 
@@ -28,7 +28,7 @@ export function installSubagentStopPropagation(
 ): void {
   // The stop is recorded on an Agent Session this runtime does not own, so the
   // listener sits at the root and disposes with the runtime's fiber.
-  ctx.effect(() => ctx.root.on('session/event', (session, event) => {
+  ctx.effect(() => ctx[Context.root].on('session/event', (session, event) => {
     if (session.header.parentSession !== undefined) return
     if (event.type !== 'turn/end') return
     const { reason } = event.data

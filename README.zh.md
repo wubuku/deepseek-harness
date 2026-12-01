@@ -75,7 +75,7 @@ pnpm dsh web
 
 `pnpm run dev:web` 会在一个终端里完成构建、启动，并在源码修改时重建 client bundle；`make help` 列出 Web 与 Desktop 对应的 Make target。完整表格见开发指南的「应用命令」一节。
 
-面向 agent：请遵循 [AGENTS.md](AGENTS.md)。
+面向 agent：请遵循 [AGENTS.md](AGENTS.md)。研究草稿（含浏览器原生 PoC 的零上下文[当前状态](docs/drafts/browser-native-dsh-poc/CURRENT-STATE.md)）索引见 [docs/drafts](docs/drafts/README.md)。
 
 ## 引用
 

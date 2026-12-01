@@ -58,7 +58,8 @@ describe('subagent stop propagation', () => {
       label: 'child task',
       delivery: 'parent',
       signal: new AbortController().signal,
-      request: { parent, prompt: [{ type: 'text', text: 'child task' }] },
+      parent,
+      prompt: [{ type: 'text', text: 'child task' }],
     })
     const child = ctx.agents.get(activation.childId)
     if (child === undefined) throw new Error('expected a live child Agent')
@@ -85,7 +86,7 @@ describe('subagent stop propagation', () => {
       await eventually(() => parent.inbox.nextStep.length === 1)
       const [notice] = parent.inbox.nextStep
       expect(notice?.source.kind).toBe('subagent-settled')
-      expect(notice?.content[0]?.type === 'text' ? notice.content[0].text : '').toContain(String(activation.childId))
+      expect(notice?.content[0]?.type === 'text' ? notice.content[0].text : '').toContain('agent-1')
       await setImmediate()
       expect(parent.status).toBe('idle')
       expect(adapter.requests).toHaveLength(requestsAtStop)
@@ -102,22 +103,22 @@ describe('subagent stop propagation', () => {
     installSubagentStopPropagation(ctx, id => stopped.push(String(id)))
     const topLevel = { id: SessionId('top-level'), header: {} } as Session
     const child = { id: SessionId('child'), header: { parentSession: SessionId('top-level') } } as Session
-    ctx.root.emit('session/event', topLevel, {
+    ctx[Context.root].emit('session/event', topLevel, {
       type: 'turn/start',
       seq: 1,
       data: { turn: 2 },
     } as SessionEvent<'turn/start'>)
-    ctx.root.emit('session/event', topLevel, {
+    ctx[Context.root].emit('session/event', topLevel, {
       type: 'turn/end',
       seq: 2,
       data: { turn: 1, reason: { kind: 'completed' } },
     } as SessionEvent<'turn/end'>)
-    ctx.root.emit('session/event', topLevel, {
+    ctx[Context.root].emit('session/event', topLevel, {
       type: 'turn/end',
       seq: 3,
       data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'parent' } } },
     } as SessionEvent<'turn/end'>)
-    ctx.root.emit('session/event', child, {
+    ctx[Context.root].emit('session/event', child, {
       type: 'turn/end',
       seq: 4,
       data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
@@ -133,7 +134,8 @@ describe('subagent stop propagation', () => {
       label: 'child task',
       delivery: 'parent',
       signal: new AbortController().signal,
-      request: { parent, prompt: [{ type: 'text', text: 'child task' }] },
+      parent,
+      prompt: [{ type: 'text', text: 'child task' }],
     })
     const child = ctx.agents.get(activation.childId)
     if (child === undefined) throw new Error('expected a live child Agent')

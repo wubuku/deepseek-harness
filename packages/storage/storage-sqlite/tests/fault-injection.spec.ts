@@ -33,7 +33,9 @@ async function freshDbPath(): Promise<string> {
 
 function unitOn(path: string): { db: DatabaseSync; unit: SqliteKvUnit } {
   const db = new DatabaseSync(path)
-  return { db, unit: new SqliteKvUnit(db, DESCRIPTOR, () => {}) }
+  // Upstream now also takes the stored version and the backend-usability and
+  // rollback-failure hooks; the fault fixture has no backend to guard.
+  return { db, unit: new SqliteKvUnit(db, DESCRIPTOR, DESCRIPTOR.version, () => {}, () => {}, () => {}) }
 }
 
 function pageCount(db: DatabaseSync): number {
