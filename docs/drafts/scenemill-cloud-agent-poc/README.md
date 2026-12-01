@@ -127,4 +127,6 @@ docker compose down -v
 
 `verify-concurrency.sh` 重写为两段硬断言：单租户 10 并发必须恰好 ≤5 放行且 ≥1 个 429，空闲回收后同租户 follow-up 必须重新 200（证明槽位零泄漏）；4 租户 × 5 并发 20 Turn 全部完成、峰值 RSS 按单位自适应换算、65s 后 `activeHandles: 0`。
 
+后续微优化（提交 `4dd7105fc6`）：DB 租约快照移出 CAS 循环，每次 claim 只查一次库；槽位释放从 `emitter.onCompletion` 改挂 Worker 流的 `doFinally`，浏览器秒断 SSE 不再提前释放租户容量——实测 5 个 50ms 即断的 Turn 仍持有 5 个槽位（第 6 个请求 429，日志 `localInFlight=5`），Worker 流真实结束后 `localInFlight=0`，60s 空闲回收释放 PG 租约后同租户恢复 200。
+
 实测：Worker 回归 7/7；Java **19/19**（新增 `TurnRateLimitAndBudgetGuardTest`：并发 10 恰好 5 成功/5 拒绝）；E2E 9/9；单租户突发 admitted=5 / rejected=5（拒绝日志 `localInFlight=5 dbActiveLeases=0`）；4×5 并发 20/20 完成、峰值 RSS 58.4 MiB；同租户 follow-up 200。`stage-runtime.mjs` 同步加固：双引号与动态 `import()` 识别、外部包传递依赖递归展开（缺失即 fail-fast）、镜像排除 `src/test`。详细数据见 [PRODUCTION-READINESS-PLAN.md](PRODUCTION-READINESS-PLAN.md) §10。
