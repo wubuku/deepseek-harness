@@ -129,4 +129,12 @@ docker compose down -v
 
 后续微优化（提交 `4dd7105fc6`）：DB 租约快照移出 CAS 循环，每次 claim 只查一次库；槽位释放从 `emitter.onCompletion` 改挂 Worker 流的 `doFinally`，浏览器秒断 SSE 不再提前释放租户容量——实测 5 个 50ms 即断的 Turn 仍持有 5 个槽位（第 6 个请求 429，日志 `localInFlight=5`），Worker 流真实结束后 `localInFlight=0`，60s 空闲回收释放 PG 租约后同租户恢复 200。
 
+**设计决策：不做 cancel-on-disconnect。** 「槽位绑定 Worker 真实流 + 断连不取消」是最终语义，不是待优化项，后续不要再改回"断连即取消"或"断连即释放槽位"：
+
+1. **保护移动端与弱网体验**：`circle-web-app` 与 Safari 场景下，用户发完指令切后台、锁屏或网络抖动导致 SSE 断开是常态。断连即取消会让已完成的推理与工具调用作废，白烧 Token。
+2. **防止"秒断重发"绕过限流刷爆账单**：若断连就提前释放 Java 槽位而 Worker 仍在后台跑，异常客户端循环"发请求 → 立刻断开"即可绕过每租户 5 并发上限，打爆 LLM 账单与 Worker 内存。按真实在跑的 Worker Turn 计数才是可靠的防刷底线。
+3. **重连与取消各有正交通道，无需耦合**：
+   - 断线重连：前端携带 `Last-Event-ID` 调 `GET /api/agent/sessions/{sessionId}/stream?afterSeq=N` 续接在途流，不占新 Turn 槽位；不应自动重放 `POST /turns`（同会话重复 POST 也会被 Worker `409 SESSION_BUSY` 挡住）。
+   - 用户主动中止：界面"停止生成"显式调 `POST /api/agent/sessions/{sessionId}/cancel`，多副本通过 PG `cancel_requested_at` + 3 秒心跳协作中止并释放槽位。
+
 实测：Worker 回归 7/7；Java **19/19**（新增 `TurnRateLimitAndBudgetGuardTest`：并发 10 恰好 5 成功/5 拒绝）；E2E 9/9；单租户突发 admitted=5 / rejected=5（拒绝日志 `localInFlight=5 dbActiveLeases=0`）；4×5 并发 20/20 完成、峰值 RSS 58.4 MiB；同租户 follow-up 200。`stage-runtime.mjs` 同步加固：双引号与动态 `import()` 识别、外部包传递依赖递归展开（缺失即 fail-fast）、镜像排除 `src/test`。详细数据见 [PRODUCTION-READINESS-PLAN.md](PRODUCTION-READINESS-PLAN.md) §10。

@@ -326,4 +326,14 @@
 | 限流器与槽位释放语义优化 | DB 租约快照移出 CAS 循环（每次 claim 仅查一次库）；槽位释放改挂 Worker 流 `doFinally`，SSE 秒断不再提前释放容量 | `4dd7105fc6` |
 | 探针脚本竞态修复 | E2E 步骤 1 的 `curl \| grep -q` pipefail 写错误；RSS 采样器在突发前启动、跨两阶段采样 | `1bbc67d0a1` |
 
+### 10.4 已定稿的设计决策（不要回退）
+
+**槽位绑定 Worker 真实流 + 断连不取消**（`4dd7105fc6`）是最终生产语义，明确**不采用** cancel-on-disconnect：
+
+1. SceneMill 含移动端（`circle-web-app`）与 Safari 场景，切后台/锁屏/弱网导致 SSE 断开是常态；断连即取消会作废已完成的推理与工具调用，白烧 Token。
+2. 若断连即释放 Java 槽位而 Worker 仍在后台跑，异常客户端循环"发请求 → 立刻断开"即可绕过每租户 5 并发上限，打爆 LLM 账单与 Worker 内存。按真实在跑的 Worker Turn 计数是防刷底线。
+3. 重连与取消各有正交通道：重连走 `GET /api/agent/sessions/{sessionId}/stream?afterSeq=N`（携带 `Last-Event-ID`，不占新槽位），不应自动重放 `POST /turns`（会被 Worker `409 SESSION_BUSY` 挡住）；用户主动中止走 `POST /api/agent/sessions/{sessionId}/cancel`（PG `cancel_requested_at` + 3s 心跳协作中止并释放槽位）。
+
+**后续 agent 注意**：不要把"断连后槽位仍被占用"当作缺陷"修复"回提前释放或自动取消；这是防刷与弱网体验的正确取舍。PoC 到此定稿，不再需要 coding agent 继续修改。
+
 **下一步恢复入口**：无阻塞项。可按主仓接入流程评审后合并。
